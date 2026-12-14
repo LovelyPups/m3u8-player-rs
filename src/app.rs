@@ -1,6 +1,7 @@
 //! 根视图：实体状态、事件订阅与整体布局（DESIGN §4.2）。
 //!
-//! 布局：header / (video_stage | side_panel) / control_bar / [bottom_bar]。
+//! 布局：title_bar / [source_bar] / (video_stage[+control_bar+toast] | side_panel)。
+//! 详见 PLAYER_LAYOUT_DESIGN.md。
 use std::cell::Cell;
 use std::io::Write;
 use std::rc::Rc;
@@ -14,7 +15,7 @@ use gpui_kit::*;
 
 use crate::download::{DownloadEvent, DownloadManager, DownloadTask, TaskStatus};
 use crate::player::{PlayerEngine, PlayerEvent};
-use crate::state::{AppState, ToastKind, UrlPlayResult};
+use crate::state::{AppState, PlaybackSource, ToastKind, UrlPlayResult, format_time};
 use crate::ui;
 
 // 全局快捷键动作（DESIGN §11：Space 播放/暂停、←/→ ±5s、↑/↓ 音量、F 全屏、
@@ -73,6 +74,12 @@ pub struct RootView {
     pub cache_busy: bool,
     /// 底部栏下载按钮正在跟踪的任务 ID（原版点击后按钮禁用到该任务结束）
     pub download_watch: Option<u32>,
+    /// SourceBar 是否展开（标题栏 ⊕ / 控制条 ⋯ 切换，默认收起以还原参考图）
+    pub source_bar_open: bool,
+    /// 右侧媒体面板是否折叠（标题栏 ☰ / 面板 ‹ 切换）
+    pub sidebar_collapsed: bool,
+    /// 控制条锁定：禁用播放/导航/进度/下载等命中，防止误触
+    pub controls_locked: bool,
     /// 引擎事件泵（持有则持续接收；实体释放即退出）
     _event_pump: Task<()>,
     /// 下载事件泵
@@ -185,6 +192,9 @@ impl RootView {
             download_tasks,
             cache_busy: false,
             download_watch: None,
+            source_bar_open: false,
+            sidebar_collapsed: false,
+            controls_locked: false,
             _event_pump,
             _download_pump,
             _subscriptions,
@@ -252,6 +262,24 @@ impl RootView {
             KeyBinding::new("ctrl-f", FocusSearch, Some("!input")),
         ]);
         view
+    }
+
+    /// 标题栏副行元信息：只展示引擎/状态真实可知的内容。
+    /// 参考图里的编码、码率、采样率需要 PlayerEvent 上报，本期不伪造。
+    pub fn media_meta(&self) -> String {
+        if self.state.is_live {
+            return "直播 · 实时流".to_string();
+        }
+        let kind = match &self.state.source {
+            PlaybackSource::Url(_) => "手动输入",
+            PlaybackSource::Item(_) => "播放列表",
+            PlaybackSource::None => "未载入媒体",
+        };
+        if self.state.duration > 0.0 {
+            format!("{kind} · {}", format_time(self.state.duration))
+        } else {
+            kind.to_string()
+        }
     }
 
     /// URL 播放（DESIGN §5.3）：空输入静默返回；无效显示红色错误 toast；
@@ -581,9 +609,25 @@ impl Render for RootView {
         // 必须 `.track_focus`：无焦点时 GPUI 只从窗口根节点分发，本层监听不到。
         let root = cx.entity();
 
-        let show_bottom = self.state.bottom_bar_visible();
-        // 全屏：只留画面 + 控制条（可退出全屏）；隐藏顶栏/侧栏播放列表/底栏。
+        // 全屏：只留画面 + 悬浮控制条；隐藏标题栏 / SourceBar / 侧栏。
         let fullscreen = window.is_fullscreen();
+
+        // 先分块构造再装配：避免多个 when 闭包同时借用 cx。
+        let title_bar = if fullscreen {
+            div()
+        } else {
+            ui::title_bar::render(self, cx)
+        };
+        let source_bar = if !fullscreen && self.source_bar_open {
+            ui::header::render(self, cx)
+        } else {
+            div()
+        };
+        let side_panel = if !fullscreen && !self.sidebar_collapsed {
+            ui::side_panel::render(self, cx)
+        } else {
+            div()
+        };
 
         div()
             .track_focus(&self.focus_handle)
@@ -677,21 +721,16 @@ impl Render for RootView {
                     });
                 }
             })
-            .when(!fullscreen, |this| this.child(ui::header::render(self, cx)))
+            .child(title_bar)
+            .child(source_bar)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h(px(0.))
                     .child(ui::video_stage::render(self, cx))
-                    .when(!fullscreen, |this| {
-                        this.child(ui::side_panel::render(self, cx))
-                    }),
+                    .child(side_panel),
             )
-            .child(ui::control_bar::render(self, cx))
-            .when(show_bottom && !fullscreen, |this| {
-                this.child(ui::bottom_bar::render(self, cx))
-            })
     }
 }
 

@@ -77,6 +77,8 @@ pub struct AppState {
     pub items: Vec<VideoEntry>,
     /// 搜索词（小写 includes 过滤）。
     pub query: String,
+    /// 播放列表显示顺序：false=原始顺序，true=倒序（侧栏「排序」切换）。
+    pub reversed: bool,
     /// 当前播放源。
     pub source: PlaybackSource,
     /// 侧栏 Tab：0=播放列表，1=下载。
@@ -107,6 +109,7 @@ impl AppState {
         Self {
             items: Vec::new(),
             query: String::new(),
+            reversed: false,
             source: PlaybackSource::None,
             tab: 0,
             playing: false,
@@ -120,17 +123,23 @@ impl AppState {
     }
 
     /// 搜索过滤后的**原始索引**（`name.to_lowercase().contains(query)`）。
+    /// 「排序」开启时在过滤结果上倒序，不改变底层 `items` 与当前播放索引。
     pub fn filtered_indices(&self) -> Vec<usize> {
         let q = self.query.to_lowercase();
-        if q.is_empty() {
-            return (0..self.items.len()).collect();
+        let mut indices: Vec<usize> = if q.is_empty() {
+            (0..self.items.len()).collect()
+        } else {
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.name.to_lowercase().contains(&q))
+                .map(|(ix, _)| ix)
+                .collect()
+        };
+        if self.reversed {
+            indices.reverse();
         }
-        self.items
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| entry.name.to_lowercase().contains(&q))
-            .map(|(ix, _)| ix)
-            .collect()
+        indices
     }
 
     /// 过滤后的条目数（不分配 Vec；供虚拟列表 `item_sizes` 定长，见 playlist_tab.rs）。

@@ -20,3 +20,6 @@ Thumbs.db
 # Local smoke / logs
 smoke_*.txt
 *.log
+
+# WorkBuddy local notes
+.workbuddy/
