@@ -49,6 +49,8 @@ pub struct RootView {
     pub volume: Entity<SliderState>,
     /// 进度条最近一次绘制的窗口坐标（点击进度换算用）
     pub seek_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// 画面区最近一次布局尺寸（逻辑像素；× DPI 后交给引擎缩放）
+    pub video_bounds: Rc<Cell<Bounds<Pixels>>>,
     /// 播放列表虚拟滚动句柄（`ScrollBounce`/`Scrollbar` 共享；滚轮滚动由
     /// `ScrollBounce` 负责把增量转为偏移，裸 `VirtualList` 只声明占有不移动）
     pub playlist_scroll: VirtualListScrollHandle,
@@ -180,6 +182,7 @@ impl RootView {
             search_input,
             volume,
             seek_bounds: Rc::new(Cell::new(Bounds::default())),
+            video_bounds: Rc::new(Cell::new(Bounds::default())),
             playlist_scroll: VirtualListScrollHandle::new(),
             player,
             playing_url: None,
@@ -611,6 +614,20 @@ impl Render for RootView {
 
         // 全屏：只留画面 + 悬浮控制条；隐藏标题栏 / SourceBar / 侧栏。
         let fullscreen = window.is_fullscreen();
+
+        // 画面区 backing 尺寸 → 引擎缩放目标（不超过源、不无谓升采样）。
+        {
+            let b = self.video_bounds.get();
+            let w = f32::from(b.size.width);
+            let h = f32::from(b.size.height);
+            if w > 1.0 && h > 1.0 {
+                let scale = window.scale_factor();
+                self.player.set_display_size(
+                    (w * scale).round() as u32,
+                    (h * scale).round() as u32,
+                );
+            }
+        }
 
         // 先分块构造再装配：避免多个 when 闭包同时借用 cx。
         // 标题栏类型是 TitleBar，与空 div 不同，故用 AnyElement 统一。

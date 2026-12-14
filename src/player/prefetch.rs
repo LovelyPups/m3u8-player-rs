@@ -21,8 +21,10 @@ use crate::download::{parse_m3u8, ByteRange, HttpClient, MediaPlaylist, Playlist
 const LOOKAHEAD_SECS: f64 = 60.0;
 /// 直播前瞻：贴着 live edge，避免囤太多旧分片拉高延迟。
 const LIVE_LOOKAHEAD_SECS: f64 = 18.0;
-/// 直播 playlist 刷新间隔。
+/// 常规直播 playlist 刷新间隔。
 const LIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+/// LL-HLS 刷新间隔（有 PART / PART-HOLD-BACK 时）。
+const LL_LIVE_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 /// 预取并发。
 const PREFETCH_CONCURRENCY: usize = 2;
 /// 单源磁盘上限（字节）。
@@ -33,6 +35,19 @@ const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 pub struct TimeRange {
     pub start: f64,
     pub end: f64,
+}
+
+/// ABR 可选变体（master 改写后经本地代理按需拉取）。
+#[derive(Debug, Clone)]
+pub struct AbrVariant {
+    pub id: String,
+    pub bandwidth: u64,
+    pub width: u32,
+    pub height: u32,
+    /// 源站 media playlist URL。
+    pub source_url: String,
+    /// 本地代理 media playlist：`http://127.0.0.1:port/p/<id>.m3u8`。
+    pub proxy_url: String,
 }
 
 #[derive(Clone)]
@@ -81,6 +96,12 @@ struct Shared {
     last_live_refresh: Mutex<Instant>,
     /// 同一资源 id 只允许一个下载者；其余等待其完成，避免并发写同一个 `.part`。
     in_flight: Mutex<HashMap<String, Arc<(Mutex<bool>, Condvar)>>>,
+    /// ABR 变体列表（按带宽升序）；空表示单码率 media。
+    abr_variants: Mutex<Vec<AbrVariant>>,
+    /// 当前 ABR 变体下标。
+    abr_index: AtomicU64,
+    /// LL-HLS：更快刷新 playlist。
+    low_latency: AtomicBool,
 }
 
 /// 一次播放源的预取会话；Drop 时停止代理与预取线程。
@@ -89,6 +110,7 @@ pub struct PrefetchSession {
     local_url: String,
     port: u16,
     last_underruns: AtomicU64,
+    last_abr_switch: Mutex<Instant>,
     _proxy: thread::JoinHandle<()>,
     _worker: thread::JoinHandle<()>,
 }
@@ -108,38 +130,43 @@ impl PrefetchSession {
         let port = addr.port();
 
         let source_text = client.get_text(source_url)?;
-        let (playlist_body, resources, timeline, nested, is_live, media_url, entry_is_media) =
-            prepare_entry_playlist(&client, source_url, &source_text, port)?;
+        let prepared = prepare_entry_playlist(&client, source_url, &source_text, port)?;
 
         // 本地 .m3u8 文件给 FFmpeg 打开（比自建 HTTP 提供 playlist 更稳）。
         // 路径用正斜杠，避免 Windows 反斜杠在部分 FFmpeg 构建上解析异常。
         let playlist_path = root.join("index.m3u8");
-        fs::write(&playlist_path, playlist_body.as_bytes())
+        fs::write(&playlist_path, prepared.playlist_body.as_bytes())
             .map_err(|e| format!("写入预取 playlist 失败：{e}"))?;
-        let local_url = playlist_path.to_string_lossy().replace('\\', "/");
+        // ABR：优先打开当前变体的代理 media URL，避免 FFmpeg 探 master 拉多路。
+        let local_url = prepared
+            .demux_url
+            .unwrap_or_else(|| playlist_path.to_string_lossy().replace('\\', "/"));
 
         let shared = Arc::new(Shared {
             stop: AtomicBool::new(false),
             yield_prefetch: AtomicBool::new(false),
             position: Mutex::new(0.0),
-            resources: Mutex::new(resources),
-            timeline: Mutex::new(timeline),
+            resources: Mutex::new(prepared.resources),
+            timeline: Mutex::new(prepared.timeline),
             ready: Mutex::new(HashSet::new()),
             cache: Mutex::new(HashMap::new()),
             cache_bytes: AtomicU64::new(0),
             lru_tick: AtomicU64::new(1),
             buffered: Mutex::new(Vec::new()),
-            playlist_body: Mutex::new(playlist_body.into_bytes()),
-            nested_playlists: Mutex::new(nested),
+            playlist_body: Mutex::new(prepared.playlist_body.into_bytes()),
+            nested_playlists: Mutex::new(prepared.nested),
             root,
             client,
             port: AtomicU64::new(port as u64),
-            is_live: AtomicBool::new(is_live),
-            media_url: Mutex::new(media_url),
-            entry_is_media: AtomicBool::new(entry_is_media),
+            is_live: AtomicBool::new(prepared.is_live),
+            media_url: Mutex::new(prepared.media_url),
+            entry_is_media: AtomicBool::new(prepared.entry_is_media),
             entry_playlist_path: playlist_path,
             last_live_refresh: Mutex::new(Instant::now()),
             in_flight: Mutex::new(HashMap::new()),
+            abr_variants: Mutex::new(prepared.variants),
+            abr_index: AtomicU64::new(prepared.abr_index as u64),
+            low_latency: AtomicBool::new(prepared.low_latency),
         });
 
         hydrate_existing(&shared);
@@ -171,6 +198,7 @@ impl PrefetchSession {
             local_url,
             port,
             last_underruns: AtomicU64::new(0),
+            last_abr_switch: Mutex::new(Instant::now()),
             _proxy: proxy,
             _worker: worker,
         })
@@ -184,12 +212,60 @@ impl PrefetchSession {
         *self.shared.position.lock().unwrap() = secs.max(0.0);
     }
 
-    pub fn on_playback_stats(&self, pos: f64, underruns: u64) {
+    pub fn abr_variants(&self) -> Vec<AbrVariant> {
+        self.shared.abr_variants.lock().unwrap().clone()
+    }
+
+    pub fn abr_index(&self) -> usize {
+        self.shared.abr_index.load(Ordering::Relaxed) as usize
+    }
+
+    /// 根据环形缓冲水位与欠载次数决定是否切变体。
+    /// 返回 `Some(proxy_url)` 时 demux 应重开该 URL 并从当前 PTS 起播。
+    pub fn on_playback_stats(
+        &self,
+        pos: f64,
+        underruns: u64,
+        ring_secs: f64,
+    ) -> Option<String> {
         self.set_position(pos);
         let prev = self.last_underruns.swap(underruns, Ordering::Relaxed);
+        let underrun_rising = underruns > prev;
         self.shared
             .yield_prefetch
-            .store(underruns > prev, Ordering::Relaxed);
+            .store(underrun_rising, Ordering::Relaxed);
+
+        let variants = self.shared.abr_variants.lock().unwrap();
+        if variants.len() < 2 {
+            return None;
+        }
+        {
+            let last = *self.last_abr_switch.lock().unwrap();
+            if last.elapsed() < Duration::from_secs(8) {
+                return None;
+            }
+        }
+        let idx = self.shared.abr_index.load(Ordering::Relaxed) as usize;
+        let idx = idx.min(variants.len() - 1);
+        let mut next = idx;
+        if underrun_rising || ring_secs < 0.35 {
+            if idx > 0 {
+                next = idx - 1;
+            }
+        } else if ring_secs > 2.5 && !underrun_rising && idx + 1 < variants.len() {
+            next = idx + 1;
+        }
+        if next == idx {
+            return None;
+        }
+        let url = variants[next].proxy_url.clone();
+        let source = variants[next].source_url.clone();
+        drop(variants);
+        self.shared.abr_index.store(next as u64, Ordering::Relaxed);
+        *self.shared.media_url.lock().unwrap() = source;
+        maybe_refresh_live(&self.shared);
+        *self.last_abr_switch.lock().unwrap() = Instant::now();
+        Some(url)
     }
 
     pub fn buffered_ranges(&self) -> Vec<TimeRange> {
@@ -230,67 +306,98 @@ fn cache_root(source_url: &str) -> Result<PathBuf, String> {
         .join(format!("{:016x}", hasher.finish())))
 }
 
+struct PreparedEntry {
+    playlist_body: String,
+    resources: HashMap<String, ResourceMeta>,
+    timeline: Vec<String>,
+    nested: HashMap<String, String>,
+    is_live: bool,
+    media_url: String,
+    entry_is_media: bool,
+    variants: Vec<AbrVariant>,
+    abr_index: usize,
+    low_latency: bool,
+    /// demux 打开地址：有 ABR 时用当前变体代理 URL。
+    demux_url: Option<String>,
+}
+
 /// 入口 playlist：media 直接改写；master 改写变体 URI 为 `/p/<id>.m3u8`，
-/// 并预解析最高带宽 media 供预取时间线（保留音轨给 FFmpeg 自己选）。
-/// 返回值末三项：`is_live`、用于刷新的 media URL、入口是否为 media。
+/// 并预解析最高带宽 media 供预取时间线。demux 直接打开选中变体，便于 ABR 切换。
 fn prepare_entry_playlist(
     client: &HttpClient,
     source_url: &str,
     source_text: &str,
     port: u16,
-) -> Result<
-    (
-        String,
-        HashMap<String, ResourceMeta>,
-        Vec<String>,
-        HashMap<String, String>,
-        bool,
-        String,
-        bool,
-    ),
-    String,
-> {
+) -> Result<PreparedEntry, String> {
     match parse_m3u8(source_text, source_url)? {
         Playlist::Media(media) => {
             if media.segments.is_empty() {
                 return Err("media playlist 无分片".into());
             }
             let is_live = !media.end_list;
+            let low_latency = media.low_latency;
             let (resources, timeline) = build_resources(&media);
             let body = rewrite_playlist_text(source_text, source_url, port);
-            Ok((
-                body,
+            Ok(PreparedEntry {
+                playlist_body: body,
                 resources,
                 timeline,
-                HashMap::new(),
+                nested: HashMap::new(),
                 is_live,
-                source_url.to_string(),
-                true,
-            ))
+                media_url: source_url.to_string(),
+                entry_is_media: true,
+                variants: Vec::new(),
+                abr_index: 0,
+                low_latency,
+                demux_url: None,
+            })
         }
-        Playlist::Master(variants) => {
-            let best = variants
-                .iter()
-                .max_by_key(|v| v.bandwidth)
-                .ok_or_else(|| "master playlist 无变体".to_string())?;
-            let media_text = client.get_text(&best.url)?;
-            let media = match parse_m3u8(&media_text, &best.url)? {
+        Playlist::Master(raw_variants) => {
+            if raw_variants.is_empty() {
+                return Err("master playlist 无变体".into());
+            }
+            let mut nested = HashMap::new();
+            let body = rewrite_master_text(source_text, source_url, port, &mut nested);
+            // 按带宽升序，便于 ABR 下标 ±1 阶梯切换。
+            let mut sorted = raw_variants;
+            sorted.sort_by_key(|v| v.bandwidth);
+            let mut abr = Vec::with_capacity(sorted.len());
+            for v in &sorted {
+                let id = resource_id(&v.url, None);
+                nested.insert(id.clone(), v.url.clone());
+                abr.push(AbrVariant {
+                    id: id.clone(),
+                    bandwidth: v.bandwidth,
+                    width: v.width,
+                    height: v.height,
+                    source_url: v.url.clone(),
+                    proxy_url: format!("http://127.0.0.1:{port}/p/{id}.m3u8"),
+                });
+            }
+            let abr_index = abr.len() - 1; // 开播选最高
+            let best = &abr[abr_index];
+            let media_text = client.get_text(&best.source_url)?;
+            let media = match parse_m3u8(&media_text, &best.source_url)? {
                 Playlist::Media(m) if !m.segments.is_empty() => m,
                 _ => return Err("最高带宽变体不是有效 media playlist".into()),
             };
             let is_live = !media.end_list;
+            let low_latency = media.low_latency;
             let (resources, timeline) = build_resources(&media);
-            let mut nested = HashMap::new();
-            let body = rewrite_master_text(source_text, source_url, port, &mut nested);
-            Ok((
-                body,
+            let demux_url = Some(best.proxy_url.clone());
+            Ok(PreparedEntry {
+                playlist_body: body,
                 resources,
                 timeline,
                 nested,
                 is_live,
-                best.url.clone(),
-                false,
-            ))
+                media_url: best.source_url.clone(),
+                entry_is_media: false,
+                variants: abr,
+                abr_index,
+                low_latency,
+                demux_url,
+            })
         }
     }
 }
@@ -520,6 +627,30 @@ fn rewrite_playlist_text(raw: &str, base_url: &str, port: u16) -> String {
                 base_url,
                 port,
                 br,
+            ));
+            out.push('\n');
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("#EXT-X-PART:") {
+            out.push_str(&rewrite_uri_attr_line(
+                "#EXT-X-PART:",
+                rest,
+                base_url,
+                port,
+                None,
+            ));
+            out.push('\n');
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("#EXT-X-PRELOAD-HINT:") {
+            out.push_str(&rewrite_uri_attr_line(
+                "#EXT-X-PRELOAD-HINT:",
+                rest,
+                base_url,
+                port,
+                None,
             ));
             out.push('\n');
             continue;
@@ -1074,9 +1205,14 @@ fn maybe_refresh_live(shared: &Shared) {
     if !shared.is_live.load(Ordering::Relaxed) {
         return;
     }
+    let interval = if shared.low_latency.load(Ordering::Relaxed) {
+        LL_LIVE_REFRESH_INTERVAL
+    } else {
+        LIVE_REFRESH_INTERVAL
+    };
     {
         let last = shared.last_live_refresh.lock().unwrap();
-        if last.elapsed() < LIVE_REFRESH_INTERVAL {
+        if last.elapsed() < interval {
             return;
         }
     }
@@ -1100,6 +1236,9 @@ fn maybe_refresh_live(shared: &Shared) {
     if media.end_list {
         shared.is_live.store(false, Ordering::Relaxed);
     }
+    shared
+        .low_latency
+        .store(media.low_latency, Ordering::Relaxed);
 
     let (new_resources, new_timeline) = build_resources(&media);
     {

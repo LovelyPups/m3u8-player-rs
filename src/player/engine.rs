@@ -29,6 +29,7 @@ use ffmpeg::util::frame::video::Video as VideoRaw;
 use super::audio::{self, AudioLevel, AudioProducer};
 use super::clock::Clock;
 use super::frame::{self, FramePool, VideoFrame};
+use super::hw;
 use super::prefetch::{PrefetchSession, TimeRange};
 
 /// 引擎 → UI 的事件（经 async_channel → 主线程 notify）。
@@ -101,6 +102,15 @@ pub struct Shared {
     pub pending: Mutex<Option<VideoFrame>>,
     /// pending 更新通知 present。
     pub pending_cv: Condvar,
+    /// 画面区 backing 像素尺寸（含 DPI）；0 表示未知，缩放时用源分辨率。
+    pub display_w: AtomicU32,
+    pub display_h: AtomicU32,
+    /// ABR：demux 重开目标 URL（代理 media playlist）。
+    abr_switch: Mutex<Option<String>>,
+    /// ABR/重开后音频解码器参数（音频线程消费）。
+    pending_audio_init: Mutex<Option<(usize, ffmpeg::Rational, i64, Parameters)>>,
+    /// 最近解码音频帧 PTS（秒，bits）；漂移校正用。
+    audio_pts_bits: AtomicU64,
 }
 
 impl Shared {
@@ -135,6 +145,11 @@ impl Shared {
             frame_pool: FramePool::new(),
             pending: Mutex::new(None),
             pending_cv: Condvar::new(),
+            display_w: AtomicU32::new(0),
+            display_h: AtomicU32::new(0),
+            abr_switch: Mutex::new(None),
+            pending_audio_init: Mutex::new(None),
+            audio_pts_bits: AtomicU64::new(0),
         }
     }
 
@@ -181,6 +196,8 @@ struct Session {
     shared: Arc<Shared>,
     /// HLS 前瞻缓存（失败时为 None，demux 直连源站）。
     prefetch: Option<PrefetchSession>,
+    /// 音频环水位（ABR / 预缓冲）。
+    audio_level: AudioLevel,
 }
 
 impl Drop for Session {
@@ -320,9 +337,21 @@ impl PlayerEngine {
                     shared.stop.store(true, Ordering::Relaxed);
                     return;
                 }
-                *engine.session.lock().unwrap() = Some(Session { shared, prefetch });
+                *engine.session.lock().unwrap() = Some(Session {
+                    shared,
+                    prefetch,
+                    audio_level,
+                });
             })
             .ok();
+    }
+
+    /// UI 上报画面区 backing 尺寸（逻辑像素 × DPI），供缩放目标使用。
+    pub fn set_display_size(&self, width: u32, height: u32) {
+        if let Some(s) = self.session.lock().unwrap().as_ref() {
+            s.shared.display_w.store(width.max(2), Ordering::Relaxed);
+            s.shared.display_h.store(height.max(2), Ordering::Relaxed);
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -379,11 +408,16 @@ impl PlayerEngine {
         }
     }
 
-    /// 同步播放位置到预取窗口；若音频欠载计数上升则让路。
+    /// 同步播放位置到预取窗口；欠载时让路；可能触发 ABR 切变体。
     pub fn hint_prefetch(&self, pos: f64, underruns: u64) {
         if let Some(s) = self.session.lock().unwrap().as_ref() {
+            let rate = s.shared.audio_rate.load(Ordering::Relaxed).max(1) as f64;
+            let ring_secs = s.audio_level.get() as f64 / (rate * 2.0);
             if let Some(p) = &s.prefetch {
-                p.on_playback_stats(pos, underruns);
+                if let Some(url) = p.on_playback_stats(pos, underruns, ring_secs) {
+                    *s.shared.abr_switch.lock().unwrap() = Some(url);
+                    s.shared.notify_wake();
+                }
             }
         }
     }
@@ -549,6 +583,62 @@ fn discard_others(
     }
 }
 
+fn open_input(
+    u: &str,
+    shared: &Arc<Shared>,
+    tight_probe: bool,
+) -> Result<ffmpeg::format::context::Input, ffmpeg::Error> {
+    let stop_flag = shared.clone();
+    let mut options = ffmpeg::Dictionary::new();
+    if tight_probe {
+        // 快速打开：HLS master 多变体时默认探测会把所有变体扫一遍。
+        options.set("analyzeduration", "1500000");
+        options.set("probesize", "2000000");
+    }
+    options.set(
+        "protocol_whitelist",
+        "file,http,https,tcp,tls,crypto,data",
+    );
+    options.set("allowed_extensions", "ALL");
+    options.set("allowed_segment_extensions", "ALL");
+    options.set("extension_picky", "0");
+    // LL / 低延迟：尽量靠近 live edge（点播有 ENDLIST 时无效）。
+    options.set("live_start_index", "-1");
+    ffmpeg::format::input_with_interrupt_and_dictionary(
+        u,
+        move || stop_flag.stop.load(Ordering::Relaxed),
+        options,
+    )
+}
+
+/// 先紧探测；失败再用默认探测；仍失败则回退 fallback_url 同样两级。
+fn open_input_resilient(
+    url: &str,
+    fallback_url: &str,
+    shared: &Arc<Shared>,
+) -> Result<ffmpeg::format::context::Input, String> {
+    match open_input(url, shared, true) {
+        Ok(i) => return Ok(i),
+        Err(e) => {
+            if let Ok(i) = open_input(url, shared, false) {
+                return Ok(i);
+            }
+            if url != fallback_url {
+                if let Ok(i) = open_input(fallback_url, shared, true) {
+                    return Ok(i);
+                }
+                if let Ok(i) = open_input(fallback_url, shared, false) {
+                    return Ok(i);
+                }
+                return Err(format!(
+                    "无法打开播放源（紧/默认探测均失败，回退亦失败）：{e}"
+                ));
+            }
+            Err(format!("无法打开播放源（紧/默认探测均失败）：{e}"))
+        }
+    }
+}
+
 fn demux_thread(
     url: String,
     fallback_url: String,
@@ -556,56 +646,19 @@ fn demux_thread(
     audio_init_tx: SyncSender<AudioInit>,
     audio_pkts_tx: SyncSender<ffmpeg::Packet>,
 ) {
-    // 限制探测规模：HLS master 有多个变体，默认探测（5s/5MB）会把所有变体
-    // 都下载一遍，实测打开要 4–15s。1.5s/2MB 足够拿到音视频参数，打开更快，
-    // 也避免未选中的变体抢占带宽（打开后再用 discard 彻底关掉其余变体）。
-    let open = |u: &str, shared: &Arc<Shared>| {
-        let stop_flag = shared.clone();
-        let mut options = ffmpeg::Dictionary::new();
-        options.set("analyzeduration", "1500000");
-        options.set("probesize", "2000000");
-        // 本地 .m3u8 + http://127.0.0.1 分片：默认 whitelist 只有 file,crypto,data，
-        // 会报 Protocol 'http' not on whitelist 并导致 Invalid data。
-        options.set(
-            "protocol_whitelist",
-            "file,http,https,tcp,tls,crypto,data",
-        );
-        // FFmpeg 7+ HLS：放宽分片扩展名检查（代理 URL 已带 .ts/.mp4 等后缀）。
-        options.set("allowed_extensions", "ALL");
-        options.set("allowed_segment_extensions", "ALL");
-        options.set("extension_picky", "0");
-        // 直播：从滑窗末尾倒数第 3 个分片起播（点播有 ENDLIST 时此选项无效）。
-        // 比从窗口开头播可明显降低开播延迟。
-        options.set("live_start_index", "-3");
-        ffmpeg::format::input_with_interrupt_and_dictionary(
-            u,
-            move || stop_flag.stop.load(Ordering::Relaxed),
-            options,
-        )
-    };
+    let mut url = url;
+    let mut fallback_url = fallback_url;
+    let mut audio_inited = false;
+    let mut first_open = true;
 
-    let mut input = match open(&url, &shared) {
+    'reload: loop {
+    let mut input = match open_input_resilient(&url, &fallback_url, &shared) {
         Ok(i) => i,
-        Err(first_err) => {
-            // 预取改写 playlist 失败时回退源站，恢复可播（预取会话可继续作废）。
-            if url != fallback_url {
-                match open(&fallback_url, &shared) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        if !shared.stop.load(Ordering::Relaxed) {
-                            shared.send(PlayerEvent::Error(format!(
-                                "无法打开播放源：{e}（预取路径亦失败：{first_err}）"
-                            )));
-                        }
-                        return;
-                    }
-                }
-            } else {
-                if !shared.stop.load(Ordering::Relaxed) {
-                    shared.send(PlayerEvent::Error(format!("无法打开播放源：{first_err}")));
-                }
-                return;
+        Err(msg) => {
+            if !shared.stop.load(Ordering::Relaxed) {
+                shared.send(PlayerEvent::Error(msg));
             }
+            return;
         }
     };
 
@@ -651,11 +704,16 @@ fn demux_thread(
     shared.stream_start_us.store(start_us, Ordering::Relaxed);
     shared.has_video.store(has_video, Ordering::Relaxed);
 
+    let resume_pos = if first_open {
+        0.0
+    } else {
+        shared.clock.position()
+    };
     // 时钟：有音频用音频主时钟，否则系统时钟
     if has_audio {
         shared.clock.set_audio_rate(shared.audio_rate.load(Ordering::Relaxed));
     }
-    shared.clock.reset(0.0);
+    shared.clock.reset(resume_pos);
     // 有音频时先进入预缓冲：时钟不动、声卡不消耗，等攒够 0.5s 音频再由
     // 位置上报线程开播（否则开头的静音段会让时钟先跑，音画永久错位）。
     shared
@@ -663,13 +721,10 @@ fn demux_thread(
         .store(true, Ordering::Relaxed);
     shared.clock.set_playing(false);
 
-    // 视频就地解码；音频参数交给音频解码线程。
+    // 视频就地解码（尽量挂硬件加速）；音频参数交给音频解码线程。
     let mut video_pipe: Option<VideoPipeline> = None;
     if let Some((_idx, tb, start, parameters)) = vinfo {
-        match ffmpeg::codec::context::Context::from_parameters(parameters)
-            .ok()
-            .and_then(|ctx| ctx.decoder().video().ok())
-        {
+        match open_video_decoder(parameters) {
             Some(decoder) => {
                 video_pipe = Some(VideoPipeline::new(tb, start, decoder));
             }
@@ -684,9 +739,21 @@ fn demux_thread(
         }
     }
     if let Some(init) = ainfo {
-        if has_audio && audio_init_tx.send(init).is_err() {
-            return;
+        if has_audio {
+            if !audio_inited {
+                if audio_init_tx.send(init).is_err() {
+                    return;
+                }
+                audio_inited = true;
+            } else {
+                *shared.pending_audio_init.lock().unwrap() = Some(init);
+                shared.notify_wake();
+            }
         }
+    }
+
+    if !first_open && resume_pos > 0.05 {
+        do_seek(&mut input, resume_pos, &shared);
     }
 
     let duration = {
@@ -694,10 +761,13 @@ fn demux_thread(
         (d > 0).then(|| d as f64 / 1_000_000.0)
     };
     shared.stream_ready.store(true, Ordering::Relaxed);
-    shared.send(PlayerEvent::Opened {
-        duration,
-        has_video: video_pipe.is_some(),
-    });
+    if first_open {
+        shared.send(PlayerEvent::Opened {
+            duration,
+            has_video: video_pipe.is_some(),
+        });
+        first_open = false;
+    }
 
     // 解复用主循环：视频就地解码 → pending 单槽；音频包路由到解码线程。
     let trace = std::env::var_os("M3U8_TRACE").is_some();
@@ -707,6 +777,15 @@ fn demux_thread(
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             return;
+        }
+        // ABR：切到新变体 URL，重开 demux。
+        if let Some(next_url) = shared.abr_switch.lock().unwrap().take() {
+            if let Some(pipe) = video_pipe.as_mut() {
+                pipe.flush_decoder();
+            }
+            url = next_url;
+            fallback_url = url.clone();
+            continue 'reload;
         }
         // seek 必须先于暂停：暂停拖进度条时仍要定位，并刷一帧静帧。
         if let Some(secs) = shared.take_seek() {
@@ -783,6 +862,14 @@ fn demux_thread(
         shared.clock.set_playing(false);
         shared.send(PlayerEvent::Ended);
     }
+    return;
+    } // 'reload
+}
+
+fn open_video_decoder(parameters: Parameters) -> Option<ffmpeg::decoder::Video> {
+    let mut ctx = ffmpeg::codec::context::Context::from_parameters(parameters).ok()?;
+    let _ = hw::try_attach_hwaccel(&mut ctx);
+    ctx.decoder().video().ok()
 }
 
 /// 暂停态 seek 后：读到下一个视频关键帧并解码，经 `force_still` 刷新静帧。
@@ -865,7 +952,7 @@ fn audio_decode_thread(
     mut producer: AudioProducer,
     shared: Arc<Shared>,
 ) {
-    let Ok((_index, _tb, _start, parameters)) = init_rx.recv() else {
+    let Ok((_index, tb, start, parameters)) = init_rx.recv() else {
         return;
     };
     let rate = shared.audio_rate.load(Ordering::Relaxed);
@@ -879,12 +966,26 @@ fn audio_decode_thread(
         eprintln!("无法创建音频解码器");
         return;
     };
-    let mut pipe = AudioPipeline::new(decoder, rate);
+    let mut pipe = AudioPipeline::new(decoder, rate, tb, start);
     let mut last_epoch = shared.seek_gen.load(Ordering::Relaxed);
 
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             return;
+        }
+        // ABR 重开：换新的音频解码器参数。
+        if let Some((_idx, tb, start, parameters)) =
+            shared.pending_audio_init.lock().unwrap().take()
+        {
+            if let Some(decoder) = ffmpeg::codec::context::Context::from_parameters(parameters)
+                .ok()
+                .and_then(|ctx| ctx.decoder().audio().ok())
+            {
+                pipe = AudioPipeline::new(decoder, rate, tb, start);
+                producer.request_flush();
+                while pkts_rx.try_recv().is_ok() {}
+                shared.notify_wake();
+            }
         }
         let epoch = shared.seek_gen.load(Ordering::Relaxed);
         if epoch != last_epoch {
@@ -993,6 +1094,7 @@ impl VideoPipeline {
             if self.decoder.receive_frame(&mut frame).is_err() {
                 break;
             }
+            let frame = hw::download_if_hw(frame);
             self.emit(frame, shared, epoch);
         }
     }
@@ -1024,14 +1126,21 @@ impl VideoPipeline {
         }
         self.last_pts = pts;
 
-        if self.scaler.is_none() || self.src_w != w || self.src_h != h {
-            if !self.rebuild(w, h) {
-                return;
-            }
+        let dw_disp = shared.display_w.load(Ordering::Relaxed);
+        let dh_disp = shared.display_h.load(Ordering::Relaxed);
+        let (dw, dh) = fit_size(w, h, dw_disp, dh_disp);
+        let fmt = frame.format();
+        let need_rebuild = self.scaler.is_none()
+            || self.src_w != w
+            || self.src_h != h
+            || self.dst_w != dw
+            || self.dst_h != dh;
+        if need_rebuild && !self.rebuild(fmt, w, h, dw, dh, &frame) {
+            return;
         }
         if let Err(e) = self.scaler.as_mut().unwrap().run(&frame, &mut self.out) {
             if matches!(e, ffmpeg::Error::InputChanged) {
-                if !self.rebuild(w, h) {
+                if !self.rebuild(fmt, w, h, dw, dh, &frame) {
                     return;
                 }
                 if self.scaler.as_mut().unwrap().run(&frame, &mut self.out).is_err() {
@@ -1063,14 +1172,27 @@ impl VideoPipeline {
         }
     }
 
-    fn rebuild(&mut self, w: u32, h: u32) -> bool {
-        let (dw, dh) = fit_size(w, h);
-        let scaler = match Scaler::get(self.decoder.format(), w, h, Pixel::BGRA, dw, dh, Flags::BILINEAR)
-        {
+    fn rebuild(
+        &mut self,
+        src_fmt: Pixel,
+        w: u32,
+        h: u32,
+        dw: u32,
+        dh: u32,
+        sample: &VideoRaw,
+    ) -> bool {
+        // 同源直通时 LANCZOS 成本可忽略；缩小时画质明显优于双线性。
+        let scaler = match Scaler::get(src_fmt, w, h, Pixel::BGRA, dw, dh, Flags::LANCZOS) {
             Ok(s) => s,
-            Err(_) => return false,
+            Err(_) => match Scaler::get(src_fmt, w, h, Pixel::BGRA, dw, dh, Flags::BICUBIC) {
+                Ok(s) => s,
+                Err(_) => return false,
+            },
         };
         self.scaler = Some(scaler);
+        if let Some(s) = self.scaler.as_ref() {
+            apply_colorspace_details(s, sample);
+        }
         self.src_w = w;
         self.src_h = h;
         self.dst_w = dw;
@@ -1092,8 +1214,44 @@ impl VideoPipeline {
             if self.decoder.receive_frame(&mut frame).is_err() {
                 break;
             }
+            let frame = hw::download_if_hw(frame);
             self.emit(frame, shared, epoch);
         }
+    }
+}
+
+/// 基础色域：把源 YUV 矩阵/范围告诉 swscale（含 BT.2020）；PQ 完整 tone-map 仍待后续。
+fn apply_colorspace_details(scaler: &Scaler, frame: &VideoRaw) {
+    use ffmpeg::util::color::{Range, Space};
+    unsafe {
+        let src_cs = match frame.color_space() {
+            Space::BT709 => ffmpeg::ffi::SWS_CS_ITU709,
+            Space::FCC => ffmpeg::ffi::SWS_CS_FCC,
+            Space::BT470BG | Space::SMPTE170M => ffmpeg::ffi::SWS_CS_SMPTE170M,
+            Space::SMPTE240M => ffmpeg::ffi::SWS_CS_SMPTE240M,
+            Space::BT2020NCL | Space::BT2020CL => ffmpeg::ffi::SWS_CS_BT2020,
+            _ => ffmpeg::ffi::SWS_CS_DEFAULT,
+        };
+        let src_range = match frame.color_range() {
+            Range::JPEG => 1,
+            _ => 0,
+        };
+        let inv = ffmpeg::ffi::sws_getCoefficients(src_cs);
+        let table = ffmpeg::ffi::sws_getCoefficients(ffmpeg::ffi::SWS_CS_ITU709);
+        if inv.is_null() || table.is_null() {
+            return;
+        }
+        // BGRA 输出按 studio→full 由 swscale 处理；brightness/contrast/sat=1<<16。
+        let _ = ffmpeg::ffi::sws_setColorspaceDetails(
+            scaler.as_ptr() as *mut _,
+            inv,
+            src_range,
+            table,
+            1, // dst full range for BGRA
+            0,
+            1 << 16,
+            1 << 16,
+        );
     }
 }
 
@@ -1105,10 +1263,18 @@ struct AudioPipeline {
     src_layout: ChannelLayout,
     src_rate: u32,
     dst_rate: u32,
+    tb: ffmpeg::Rational,
+    start: i64,
+    last_drift_check: std::time::Instant,
 }
 
 impl AudioPipeline {
-    fn new(decoder: ffmpeg::decoder::Audio, dst_rate: u32) -> Self {
+    fn new(
+        decoder: ffmpeg::decoder::Audio,
+        dst_rate: u32,
+        tb: ffmpeg::Rational,
+        start: i64,
+    ) -> Self {
         Self {
             decoder,
             resampler: None,
@@ -1116,6 +1282,9 @@ impl AudioPipeline {
             src_layout: ChannelLayout::STEREO,
             src_rate: 0,
             dst_rate,
+            tb,
+            start,
+            last_drift_check: std::time::Instant::now(),
         }
     }
 
@@ -1140,6 +1309,19 @@ impl AudioPipeline {
         if src_n == 0 {
             return;
         }
+        // 记录音频 PTS，供与主时钟比对做漂移补偿。
+        if let Some(pts) = frame.timestamp().or_else(|| frame.pts()) {
+            let secs = {
+                use ffmpeg::Rescale;
+                let start = if self.start == i64::MIN { 0 } else { self.start };
+                let us = (pts - start).rescale(self.tb, ffmpeg::Rational::new(1, 1_000_000));
+                us as f64 / 1_000_000.0
+            };
+            shared
+                .audio_pts_bits
+                .store(secs.to_bits(), Ordering::Relaxed);
+            self.maybe_correct_drift(shared, secs);
+        }
         let src_rate = frame.rate().max(1) as f64;
         let cap = (src_n as f64 * self.dst_rate as f64 / src_rate).ceil() as usize + 64;
         let mut out = AudioFrame::new(Sample::F32(SampleType::Packed), cap, ChannelLayout::STEREO);
@@ -1155,6 +1337,37 @@ impl AudioPipeline {
             shared
                 .audio_samples
                 .fetch_add(n as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// 每 ~2s 比对音频 PTS 与主时钟，微调 swr 补偿（±0.1% 量级）。
+    fn maybe_correct_drift(&mut self, shared: &Shared, audio_pts: f64) {
+        if self.last_drift_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.last_drift_check = std::time::Instant::now();
+        if !shared.clock.playing() || shared.prebuffering.load(Ordering::Relaxed) {
+            return;
+        }
+        let clock = shared.clock.position();
+        let delta = audio_pts - clock;
+        // 忽略过大跳变（seek 后）；只纠平稳漂移。
+        if !(0.02..0.35).contains(&delta.abs()) {
+            return;
+        }
+        let Some(resampler) = self.resampler.as_mut() else {
+            return;
+        };
+        // sample_delta：在接下来约 2s 内消化偏差。
+        let sample_delta = (delta * self.dst_rate as f64).round() as i32;
+        let limit = (self.dst_rate as i32 / 5).max(1);
+        let compensation = sample_delta.clamp(-limit, limit);
+        unsafe {
+            let _ = ffmpeg::ffi::swr_set_compensation(
+                resampler.as_mut_ptr(),
+                compensation,
+                self.dst_rate as i32 * 2,
+            );
         }
     }
 
@@ -1401,15 +1614,17 @@ fn is_h5e_packet(packet: &ffmpeg::Packet) -> bool {
         .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && w[3] == 0x79 && w[4] == 1)
 }
 
-/// 缩放目标尺寸：最长边不超过 1280，保持纵横比，宽高取偶数。
-fn fit_size(w: u32, h: u32) -> (u32, u32) {
-    const MAX: u32 = 1280;
-    let (mut w, mut h) = (w.max(2), h.max(2));
-    let longest = w.max(h);
-    if longest > MAX {
-        let scale = MAX as f64 / longest as f64;
-        w = (w as f64 * scale) as u32;
-        h = (h as f64 * scale) as u32;
+/// 缩放目标：不超过源分辨率、不超过画面区 backing 尺寸；源 ≤ 屏幕时直通。
+fn fit_size(src_w: u32, src_h: u32, disp_w: u32, disp_h: u32) -> (u32, u32) {
+    let (sw, sh) = (src_w.max(2), src_h.max(2));
+    if disp_w < 2 || disp_h < 2 {
+        return ((sw & !1).max(2), (sh & !1).max(2));
     }
-    ((w & !1).max(2), (h & !1).max(2))
+    // Contain：等比装入画面区，且永不放大超过源。
+    let scale = (disp_w as f64 / sw as f64)
+        .min(disp_h as f64 / sh as f64)
+        .min(1.0);
+    let dw = ((sw as f64 * scale) as u32 & !1).max(2);
+    let dh = ((sh as f64 * scale) as u32 & !1).max(2);
+    (dw, dh)
 }

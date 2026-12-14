@@ -51,6 +51,12 @@ pub struct MediaPlaylist {
     pub init: Option<Segment>,
     /// 是否含 `EXT-X-ENDLIST`（点播终态；直播流无此项）。
     pub end_list: bool,
+    /// 含 `EXT-X-PART` / `PART-HOLD-BACK` 时视为低延迟 HLS。
+    pub low_latency: bool,
+    /// `EXT-X-TARGETDURATION`（秒）；直播刷新节奏参考。
+    pub target_duration_secs: f64,
+    /// `EXT-X-SERVER-CONTROL:PART-HOLD-BACK`（秒）。
+    pub part_hold_back_secs: Option<f64>,
 }
 
 /// master playlist 中的一个变体。
@@ -58,6 +64,9 @@ pub struct MediaPlaylist {
 pub struct Variant {
     pub url: String,
     pub bandwidth: u64,
+    /// `RESOLUTION=WxH`；缺失时为 0。
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -85,9 +94,12 @@ pub fn parse(text: &str, base_url: &str) -> Result<Playlist, String> {
     let mut segments = Vec::new();
     let mut init = None;
     let mut end_list = false;
+    let mut low_latency = false;
+    let mut target_duration_secs = 0.0;
+    let mut part_hold_back_secs = None;
 
     // 解析过程中的暂存状态
-    let mut pending_variant: Option<u64> = None;
+    let mut pending_variant: Option<(u64, u32, u32)> = None;
     let mut pending_range: Option<(u64, Option<u64>)> = None;
     let mut pending_duration_ms: u64 = 0;
     let mut current_key: Option<Aes128Key> = None;
@@ -116,6 +128,65 @@ pub fn parse(text: &str, base_url: &str) -> Result<Playlist, String> {
             continue;
         }
 
+        if let Some(rest) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
+            target_duration_secs = rest.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("#EXT-X-SERVER-CONTROL:") {
+            let attrs = parse_attrs(rest);
+            if let Some(v) = attrs
+                .get("PART-HOLD-BACK")
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                part_hold_back_secs = Some(v.max(0.0));
+                low_latency = true;
+            }
+            if attrs.contains_key("CAN-BLOCK-RELOAD") {
+                low_latency = true;
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("#EXT-X-PART:") {
+            // LL-HLS partial segment：并入时间线，缩短直播起播/刷新粒度。
+            let attrs = parse_attrs(rest);
+            let Some(uri) = attrs.get("URI") else {
+                continue;
+            };
+            let dur = attrs
+                .get("DURATION")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(0.0)
+                .max(0.0);
+            let byte_range = attrs.get("BYTERANGE").and_then(|r| {
+                let mut it = r.splitn(2, '@');
+                let length = it.next()?.trim().parse().ok()?;
+                let offset = it.next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+                Some(ByteRange { offset, length })
+            });
+            let sequence = media_sequence + segment_index;
+            let key = current_key.as_ref().map(|k| Aes128Key {
+                uri: k.uri.clone(),
+                iv: k.iv.or(Some(sequence_iv(sequence))),
+            });
+            segments.push(Segment {
+                url: resolve(base_url, uri),
+                byte_range,
+                key,
+                duration_ms: (dur * 1000.0).round() as u64,
+            });
+            segment_index += 1;
+            low_latency = true;
+            continue;
+        }
+
+        if line.starts_with("#EXT-X-PRELOAD-HINT:") {
+            low_latency = true;
+            // 预取层可后续按 HINT 拉下一 PART；解析侧先标记 LL。
+            continue;
+        }
+
         if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             is_master = true;
             let attrs = parse_attrs(rest);
@@ -123,7 +194,16 @@ pub fn parse(text: &str, base_url: &str) -> Result<Playlist, String> {
                 .get("BANDWIDTH")
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0);
-            pending_variant = Some(bandwidth);
+            let (width, height) = attrs
+                .get("RESOLUTION")
+                .and_then(|r| {
+                    let mut it = r.splitn(2, 'x');
+                    let w = it.next()?.parse().ok()?;
+                    let h = it.next()?.parse().ok()?;
+                    Some((w, h))
+                })
+                .unwrap_or((0, 0));
+            pending_variant = Some((bandwidth, width, height));
             continue;
         }
 
@@ -194,8 +274,13 @@ pub fn parse(text: &str, base_url: &str) -> Result<Playlist, String> {
         // 以下是 URI 行
         let url = resolve(base_url, line);
 
-        if let Some(bandwidth) = pending_variant.take() {
-            variants.push(Variant { url, bandwidth });
+        if let Some((bandwidth, width, height)) = pending_variant.take() {
+            variants.push(Variant {
+                url,
+                bandwidth,
+                width,
+                height,
+            });
             continue;
         }
 
@@ -237,6 +322,9 @@ pub fn parse(text: &str, base_url: &str) -> Result<Playlist, String> {
             segments,
             init,
             end_list,
+            low_latency,
+            target_duration_secs,
+            part_hold_back_secs,
         }))
     }
 }
@@ -342,6 +430,24 @@ mod tests {
         let best = parse(text, BASE).unwrap().best_variant().cloned().unwrap();
         assert_eq!(best.url, "https://example.com/live/high.m3u8");
         assert_eq!(best.bandwidth, 2_500_000);
+        assert_eq!(best.width, 1920);
+        assert_eq!(best.height, 1080);
+    }
+
+    #[test]
+    fn parses_ll_hls_parts() {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:4\n\
+            #EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.5\n\
+            #EXT-X-PART:DURATION=0.5,URI=\"p0.1.mp4\"\n\
+            #EXT-X-PART:DURATION=0.5,URI=\"p0.2.mp4\"\n\
+            #EXTINF:4,\nseg0.mp4\n";
+        let Playlist::Media(media) = parse(text, BASE).unwrap() else {
+            panic!("expected media");
+        };
+        assert!(media.low_latency);
+        assert_eq!(media.part_hold_back_secs, Some(1.5));
+        assert!(media.segments.len() >= 2);
+        assert_eq!(media.segments[0].duration_ms, 500);
     }
 
     #[test]

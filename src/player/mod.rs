@@ -7,6 +7,7 @@ mod audio;
 mod clock;
 mod engine;
 mod frame;
+mod hw;
 mod prefetch;
 
 pub use engine::{PlayerEngine, PlayerEvent};

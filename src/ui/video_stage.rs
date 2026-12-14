@@ -4,6 +4,7 @@
 //! 所有叠加元素用 absolute 定位在同一 relative 容器里，绘制顺序即命中顺序：
 //! 越靠后的 child 越在上层，因此控制条最后绘制以保证可点击。
 
+use gpui_kit::base::ElementExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -13,11 +14,13 @@ use crate::state::PlaybackSource;
 use super::{ACCENT, ACCENT_SOFT, CANVAS, ERROR, PLACEHOLDER, RAISED, TEXT, TEXT_MUTED};
 
 pub fn render(view: &RootView, cx: &mut Context<RootView>) -> Div {
+    let video_bounds = view.video_bounds.clone();
     div()
         .relative()
         .flex_1()
         .min_w(px(0.))
         .bg(rgb(CANVAS))
+        .on_prepaint(move |prepainted, _, _| video_bounds.set(prepainted))
         .child(frame_layer(view))
         .child(top_badges(view))
         .child(error_overlay(view, cx))
