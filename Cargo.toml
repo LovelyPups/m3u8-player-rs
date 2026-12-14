@@ -1,0 +1,52 @@
+[package]
+name = "m3u8-player"
+version = "0.1.0"
+edition = "2024"
+description = "M3U8 Video Player Desktop App (Rust + GPUI Kit)"
+license = "ISC"
+
+[dependencies]
+gpui-kit = "0.13"
+# 原生文件对话框（打开 txt 播放列表）
+rfd = "0.15"
+# 播放引擎：FFmpeg 动态链接（LGPL）+ 音频输出
+# 仅启用解码/封装/缩放/重采样，避免多余的 avdevice/avfilter DLL 依赖
+ffmpeg-next = { version = "9.1", default-features = false, features = [
+    "codec",
+    "format",
+    "software-resampling",
+    "software-scaling",
+] }
+cpal = "0.16"
+# 引擎事件通道（与 gpui 已依赖的同版本，不会引入额外下载）
+async-channel = "2.5"
+# 与 gpui 使用同一 image 版本（BGRA 帧提交）
+image = { version = "0.25", default-features = false }
+# 下载子系统：HTTP（默认头/限重定向/30s 超时/gzip+br 自动解压）
+reqwest = { version = "0.12", features = ["blocking", "gzip", "brotli", "deflate"] }
+# 下载历史持久化
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# 平台目录（下载目录 / 应用数据目录）
+dirs = "6"
+# HLS AES-128 分片解密
+aes = "0.8"
+cbc = { version = "0.1", features = ["block-padding"] }
+# m3u8 相对 URI 解析
+url = "2"
+
+[profile.dev]
+# GPUI 依赖树较大，适度优化编译产物的运行速度
+opt-level = 1
+# 0 = 完全关闭调试信息，最省空间；1 = 部分调试信息
+debug = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+# 打包用：strip 调试信息 + thin-LTO 折中体积与编译时长
+opt-level = 3
+lto = "thin"
+strip = "debuginfo"
+codegen-units = 16

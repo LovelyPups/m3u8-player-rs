@@ -1,0 +1,6 @@
+# 默认 stable。Windows 链接 vendor FFmpeg 时请使用 gnu 主机工具链，例如：
+#   rustup default stable-x86_64-pc-windows-gnu
+# Linux / macOS 使用主机默认即可；若曾被 Windows 配置覆盖：
+#   rustup override set stable
+[toolchain]
+channel = "stable"

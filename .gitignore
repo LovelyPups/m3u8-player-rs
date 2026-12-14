@@ -1,0 +1,22 @@
+# Build
+/target/
+/dist/
+
+# Machine-local cargo config (BINDGEN / toolchain paths)
+.cargo/config.toml
+
+# FFmpeg / clang vendor blobs (use scripts/setup-windows.ps1)
+/vendor/ffmpeg/
+/vendor/clang23/
+/vendor/*.zip
+
+# IDE / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local smoke / logs
+smoke_*.txt
+*.log
