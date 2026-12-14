@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 use std::time::{Duration, Instant};
 
@@ -38,12 +39,8 @@ fn main() {
                         size(px(1200.), px(800.)),
                         cx,
                     )),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("M3U8 播放器".into()),
-                        appears_transparent: false,
-                        traffic_light_position: None,
-                    }),
-                    ..Default::default()
+                    window_min_size: Some(size(px(900.), px(560.))),
+                    ..TitleBar::window_options()
                 },
                 cx,
                 |window, cx| cx.new(|cx| RootView::new(window, cx)),

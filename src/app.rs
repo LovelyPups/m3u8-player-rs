@@ -613,10 +613,11 @@ impl Render for RootView {
         let fullscreen = window.is_fullscreen();
 
         // 先分块构造再装配：避免多个 when 闭包同时借用 cx。
-        let title_bar = if fullscreen {
-            div()
+        // 标题栏类型是 TitleBar，与空 div 不同，故用 AnyElement 统一。
+        let title_bar: Option<AnyElement> = if fullscreen {
+            None
         } else {
-            ui::title_bar::render(self, cx)
+            Some(ui::title_bar::render(self, cx).into_any_element())
         };
         let source_bar = if !fullscreen && self.source_bar_open {
             ui::header::render(self, cx)
@@ -721,7 +722,7 @@ impl Render for RootView {
                     });
                 }
             })
-            .child(title_bar)
+            .children(title_bar)
             .child(source_bar)
             .child(
                 div()

@@ -11,7 +11,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -79,6 +79,8 @@ struct Shared {
     entry_is_media: AtomicBool,
     entry_playlist_path: PathBuf,
     last_live_refresh: Mutex<Instant>,
+    /// 同一资源 id 只允许一个下载者；其余等待其完成，避免并发写同一个 `.part`。
+    in_flight: Mutex<HashMap<String, Arc<(Mutex<bool>, Condvar)>>>,
 }
 
 /// 一次播放源的预取会话；Drop 时停止代理与预取线程。
@@ -137,6 +139,7 @@ impl PrefetchSession {
             entry_is_media: AtomicBool::new(entry_is_media),
             entry_playlist_path: playlist_path,
             last_live_refresh: Mutex::new(Instant::now()),
+            in_flight: Mutex::new(HashMap::new()),
         });
 
         hydrate_existing(&shared);
@@ -191,6 +194,19 @@ impl PrefetchSession {
 
     pub fn buffered_ranges(&self) -> Vec<TimeRange> {
         self.shared.buffered.lock().unwrap().clone()
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.shared.is_live.load(Ordering::Relaxed)
+    }
+
+    /// 当前时间线末端（秒）；无分片时返回 None。
+    pub fn live_edge(&self) -> Option<f64> {
+        let timeline = self.shared.timeline.lock().unwrap();
+        let resources = self.shared.resources.lock().unwrap();
+        let id = timeline.last()?;
+        let meta = resources.get(id)?;
+        Some(meta.start? + meta.duration?)
     }
 }
 
@@ -906,24 +922,63 @@ fn fetch_and_store(shared: &Shared, meta: &ResourceMeta) -> Result<Vec<u8>, Stri
         return Ok(data);
     }
 
-    let tmp = shared.root.join(format!("{}.part", meta.id));
-    let segment = Segment {
-        url: meta.url.clone(),
-        byte_range: meta.byte_range,
-        key: None,
-        duration_ms: meta
-            .duration
-            .map(|d| (d * 1000.0).round() as u64)
-            .unwrap_or(0),
+    // in-flight 去重：同 id 只允许一个下载者写 `{id}.part`。
+    let gate = {
+        let mut map = shared.in_flight.lock().unwrap();
+        if let Some(existing) = map.get(&meta.id).cloned() {
+            drop(map);
+            let (done, cv) = &*existing;
+            let mut finished = done.lock().unwrap();
+            while !*finished {
+                finished = cv.wait(finished).unwrap();
+            }
+            drop(finished);
+            // 下载者已结束：命中则读缓存，失败则向上返回（避免再开并发写）。
+            if path.is_file() {
+                let data = fs::read(&path).map_err(|e| format!("读缓存失败：{e}"))?;
+                insert_cache(shared, &meta.id, path, data.len() as u64);
+                shared.ready.lock().unwrap().insert(meta.id.clone());
+                recompute_buffered(shared);
+                return Ok(data);
+            }
+            if let Some(ent) = shared.cache.lock().unwrap().get(&meta.id).cloned() {
+                return fs::read(&ent.path).map_err(|e| format!("读缓存失败：{e}"));
+            }
+            return Err(format!("资源 {} 并发下载失败", meta.id));
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        map.insert(meta.id.clone(), gate.clone());
+        gate
     };
-    shared.client.download(&segment, &tmp)?;
-    let data = fs::read(&tmp).map_err(|e| format!("读临时文件失败：{e}"))?;
-    fs::rename(&tmp, &path).map_err(|e| format!("提交缓存失败：{e}"))?;
-    insert_cache(shared, &meta.id, path, data.len() as u64);
-    shared.ready.lock().unwrap().insert(meta.id.clone());
-    recompute_buffered(shared);
-    evict_if_needed(shared);
-    Ok(data)
+
+    let result = (|| {
+        let tmp = shared.root.join(format!("{}.part", meta.id));
+        let segment = Segment {
+            url: meta.url.clone(),
+            byte_range: meta.byte_range,
+            key: None,
+            duration_ms: meta
+                .duration
+                .map(|d| (d * 1000.0).round() as u64)
+                .unwrap_or(0),
+        };
+        shared.client.download(&segment, &tmp)?;
+        let data = fs::read(&tmp).map_err(|e| format!("读临时文件失败：{e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("提交缓存失败：{e}"))?;
+        insert_cache(shared, &meta.id, path, data.len() as u64);
+        shared.ready.lock().unwrap().insert(meta.id.clone());
+        recompute_buffered(shared);
+        evict_if_needed(shared);
+        Ok(data)
+    })();
+
+    {
+        let (done, cv) = &*gate;
+        *done.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    shared.in_flight.lock().unwrap().remove(&meta.id);
+    result
 }
 
 fn insert_cache(shared: &Shared, id: &str, path: PathBuf, bytes: u64) {

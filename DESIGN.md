@@ -91,7 +91,7 @@ src/
 > v2.0 起窗口布局按参考图重构，完整设计方案见 **[PLAYER_LAYOUT_DESIGN.md](./PLAYER_LAYOUT_DESIGN.md)**。
 
 ```
-┌─ TitleBar 44px（片名 · 元信息 | 侧栏/全屏）────────┐
+┌─ TitleBar（片名 · 元信息 | 侧栏/全屏 | 平台窗口控件）─┐
 ├─ [SourceBar 52px：URL 输入 + 播放 + 打开]（按需展开）┤
 ├──────────────────────────────┬─ SidePanel 300px ─┤
 │  VideoStage（画面铺满）        │  列表 | 下载 Tab   │

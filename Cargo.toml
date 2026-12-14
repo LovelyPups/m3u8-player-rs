@@ -34,6 +34,7 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["block-padding"] }
 # m3u8 相对 URI 解析
 url = "2"
+rtrb = "0.3"
 
 [profile.dev]
 # GPUI 依赖树较大，适度优化编译产物的运行速度

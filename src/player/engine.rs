@@ -1,17 +1,15 @@
 //! 播放引擎：FFmpeg demux/decode + swscale/swresample + cpal 输出（DESIGN §3.2/§5.4）。
 //!
 //! 线程划分（会话）：
-//! - `demux_thread`：打开源、读包、**只路由**数据到解码通道，处理 seek/EOS。
-//!   视频包满则丢（视频是从，可丢帧），音频包满则短暂等待（主时钟绝不丢）。
-//! - `video_decode_thread`：解码 + swscale → BGRA 帧（可安全阻塞，独立于音频）。
-//! - `audio_decode_thread`：解码 + swresample → 环形缓冲（主时钟来源）。
-//! - `present_thread`：按主时钟节拍把视频帧放入「最新帧」槽，并上报 FrameReady。
+//! - `demux_thread`：打开源、读包、**视频就地解码**、音频包路由；处理 seek/EOS。
+//! - `audio_decode_thread`：解码 + swresample → 无锁 SPSC 环（主时钟来源）。
+//! - `present_thread`：从单槽 `pending` 取帧，按主时钟写入 `latest` 并上报 FrameReady。
 //! - `ticker_thread`：每 250ms 上报 Position。
 //! - `audio-output`（audio.rs）：cpal 回调推进主时钟。
 
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::thread;
 use std::time::Duration;
 
@@ -28,9 +26,9 @@ use ffmpeg::software::scaling::flag::Flags;
 use ffmpeg::util::frame::audio::Audio as AudioFrame;
 use ffmpeg::util::frame::video::Video as VideoRaw;
 
-use super::audio::{self, AudioRing};
+use super::audio::{self, AudioLevel, AudioProducer};
 use super::clock::Clock;
-use super::frame::VideoFrame;
+use super::frame::{self, FramePool, VideoFrame};
 use super::prefetch::{PrefetchSession, TimeRange};
 
 /// 引擎 → UI 的事件（经 async_channel → 主线程 notify）。
@@ -76,7 +74,7 @@ pub struct Shared {
     pub audio_samples: AtomicU64,
     /// 实际使用的音频采样率（0 = 无声/系统时钟）。
     pub audio_rate: AtomicU32,
-    /// 诊断：视频包因队列满被丢弃的数量。
+    /// 诊断：视频包因 GOP 丢弃等被跳过的数量。
     pub vpkts_dropped: AtomicU64,
     /// 诊断：已解码视频帧数。
     pub vframes_decoded: AtomicU64,
@@ -86,15 +84,23 @@ pub struct Shared {
     pub vframes_dup_pts: AtomicU64,
     /// 央视 h5e 加密标记计数（见 `is_h5e_packet`）。
     pub h5e_markers: AtomicU64,
-    /// 诊断：队列深度（视频包 / 音频包 / 已解码帧）。
-    pub vq: AtomicU64,
+    /// 诊断：音频包队列深度。
     pub aq: AtomicU64,
-    pub fq: AtomicU64,
-    /// 诊断：累计送入解码线程的包数。
-    pub vpkts_in: AtomicU64,
+    /// 诊断：累计送入音频解码的包数。
     pub apkts_in: AtomicU64,
     /// 诊断：音频欠载次数（回调没取到足够样本）。
     pub audio_underruns: AtomicU64,
+    /// 暂停态 seek 后：下一帧直写 `latest`，刷新静帧。
+    pub force_still: AtomicBool,
+    /// 暂停 / stop / seek 唤醒 demux、音频背压等待。
+    pub wake_lock: Mutex<()>,
+    pub wake_cv: Condvar,
+    /// BGRA 帧缓冲池。
+    pub frame_pool: FramePool,
+    /// 单槽待展示帧（demux 覆盖写入；present 取走）。
+    pub pending: Mutex<Option<VideoFrame>>,
+    /// pending 更新通知 present。
+    pub pending_cv: Condvar,
 }
 
 impl Shared {
@@ -120,21 +126,53 @@ impl Shared {
             vframes_presented: AtomicU64::new(0),
             vframes_dup_pts: AtomicU64::new(0),
             h5e_markers: AtomicU64::new(0),
-            vq: AtomicU64::new(0),
             aq: AtomicU64::new(0),
-            fq: AtomicU64::new(0),
-            vpkts_in: AtomicU64::new(0),
             apkts_in: AtomicU64::new(0),
             audio_underruns: AtomicU64::new(0),
+            force_still: AtomicBool::new(false),
+            wake_lock: Mutex::new(()),
+            wake_cv: Condvar::new(),
+            frame_pool: FramePool::new(),
+            pending: Mutex::new(None),
+            pending_cv: Condvar::new(),
         }
     }
 
+    /// FrameReady / Position 可丢（合批）；Opened / Ended / Error 尽量送达。
     fn send(&self, event: PlayerEvent) {
+        if matches!(event, PlayerEvent::FrameReady | PlayerEvent::Position(_)) {
+            let _ = self.events.try_send(event);
+            return;
+        }
+        for _ in 0..64 {
+            if self.events.try_send(event.clone()).is_ok() {
+                return;
+            }
+            // 通道被 FrameReady 占满时短暂让出，等 UI 泵走
+            thread::sleep(Duration::from_millis(1));
+        }
         let _ = self.events.try_send(event);
     }
 
     fn take_seek(&self) -> Option<f64> {
         self.seek.lock().unwrap().take()
+    }
+
+    fn notify_wake(&self) {
+        self.wake_cv.notify_all();
+        self.pending_cv.notify_all();
+    }
+
+    /// 覆盖写入 pending；旧帧还回池。
+    fn publish_pending(&self, frame: VideoFrame) {
+        let old = {
+            let mut slot = self.pending.lock().unwrap();
+            slot.replace(frame)
+        };
+        if let Some(old) = old {
+            self.frame_pool.give(old.data);
+        }
+        self.pending_cv.notify_all();
     }
 }
 
@@ -148,6 +186,7 @@ struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.notify_wake();
     }
 }
 
@@ -168,7 +207,8 @@ impl PlayerEngine {
                 eprintln!("FFmpeg 初始化失败: {e}");
             }
         });
-        let (tx, rx) = async_channel::unbounded();
+        // capacity(1)：UI 只需知道「有更新」；慢时 FrameReady/Position 直接合批丢掉。
+        let (tx, rx) = async_channel::bounded(1);
         (
             Arc::new(Self {
                 session: Mutex::new(None),
@@ -212,60 +252,46 @@ impl PlayerEngine {
                 let shared = Arc::new(Shared::new(engine.events.clone(), volume));
                 // 从设备启动那一刻就进入预缓冲：播放源就绪前声卡只输出静音、不消耗缓冲。
                 shared.prebuffering.store(true, Ordering::Relaxed);
-                // 音频环形缓冲 4s：解复用节奏跟随视频解码（见下方视频包队列说明），音频
-                // 能持续稳定供给；4s 足以吸收 HLS 分片下载抖动，又不会让暂停/seek 反应迟钝。
-                let ring = Arc::new(AudioRing::new(4));
+                // 无锁 SPSC 环 4s：解码写、cpal 读，互不抢 Mutex。
+                let (audio_tx, audio_rx, audio_level) = audio::split_ring(4);
 
                 // 音频设备在后台线程建立；失败则降级为无声视频（时钟走系统时间）。
-                let audio_rate = audio::start(shared.clone(), ring.clone())
+                let audio_rate = audio::start(shared.clone(), audio_rx)
                     .ok()
                     .map(|p| p.sample_rate);
                 shared
                     .audio_rate
                     .store(audio_rate.unwrap_or(0), Ordering::Relaxed);
 
-                let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<VideoFrame>(16);
-                // 流初始化消息（索引、时基、起始、参数）——解码线程据此创建解码器
-                let (video_init_tx, video_init_rx) = std::sync::mpsc::sync_channel::<VideoInit>(1);
                 let (audio_init_tx, audio_init_rx) = std::sync::mpsc::sync_channel::<AudioInit>(1);
-                // 解包路由队列刻意「浅」：
-                // 只有一个解复用线程，视频包队列一旦被网络速度瞬间填满（HLS 能跑到 40x 实时），
-                // 解复用就会永久阻塞在视频上，音频包再也读不出来 → 音频主时钟停摆（实测
-                // 表现为播放 15s 后彻底卡死、音画不同步）。所以视频队列只留 ~1s（32 包），
-                // 让解复用跟着视频解码（约 25 包/秒）的节奏走，音频包就能持续穿过。
-                // 音频队列 256 包 ≈ 6s（AAC 1024 样本/包），给分片下载抖动留余量。
-                let (video_pkts_tx, video_pkts_rx) =
-                    std::sync::mpsc::sync_channel::<ffmpeg::Packet>(32);
+                // 音频队列 256 包 ≈ 6s，给分片下载抖动留余量。
                 let (audio_pkts_tx, audio_pkts_rx) =
                     std::sync::mpsc::sync_channel::<ffmpeg::Packet>(256);
 
                 let s = shared.clone();
                 thread::Builder::new()
                     .name("player-present".into())
-                    .spawn(move || present_thread(frame_rx, s))
+                    .spawn(move || present_thread(s))
                     .ok();
                 let s = shared.clone();
-                let r = ring.clone();
+                let level = audio_level.clone();
                 thread::Builder::new()
                     .name("player-ticker".into())
-                    .spawn(move || ticker_thread(s, r))
+                    .spawn(move || ticker_thread(s, level))
                     .ok();
                 if std::env::var_os("M3U8_TRACE").is_some() {
                     let s = shared.clone();
-                    let ring = ring.clone();
+                    let level = audio_level.clone();
                     thread::Builder::new()
                         .name("player-diag".into())
                         .spawn(move || {
                             while !s.stop.load(Ordering::Relaxed) {
                                 println!(
-                                    "[diag] pos={:5.2}s ring={:5.2}s vq={:3} aq={:3} fq={:2} vin={:5} ain={:5} under={}",
+                                    "[diag] pos={:5.2}s ring={:5.2}s aq={:3} ain={:5} under={}",
                                     s.clock.position(),
-                                    ring.level() as f64
+                                    level.get() as f64
                                         / (s.audio_rate.load(Ordering::Relaxed).max(1) as f64 * 2.0),
-                                    s.vq.load(Ordering::Relaxed),
                                     s.aq.load(Ordering::Relaxed),
-                                    s.fq.load(Ordering::Relaxed),
-                                    s.vpkts_in.load(Ordering::Relaxed),
                                     s.apkts_in.load(Ordering::Relaxed),
                                     s.audio_underruns.load(Ordering::Relaxed),
                                 );
@@ -276,28 +302,17 @@ impl PlayerEngine {
                 }
                 let s = shared.clone();
                 thread::Builder::new()
-                    .name("player-video-decode".into())
-                    .spawn(move || video_decode_thread(video_init_rx, video_pkts_rx, frame_tx, s))
-                    .ok();
-                let s = shared.clone();
-                thread::Builder::new()
                     .name("player-audio-decode".into())
-                    .spawn(move || audio_decode_thread(audio_init_rx, audio_pkts_rx, ring, s))
+                    .spawn(move || {
+                        audio_decode_thread(audio_init_rx, audio_pkts_rx, audio_tx, s)
+                    })
                     .ok();
                 let s = shared.clone();
                 let origin_url = url;
                 thread::Builder::new()
                     .name("player-demux".into())
                     .spawn(move || {
-                        demux_thread(
-                            demux_url,
-                            origin_url,
-                            s,
-                            video_init_tx,
-                            audio_init_tx,
-                            video_pkts_tx,
-                            audio_pkts_tx,
-                        )
+                        demux_thread(demux_url, origin_url, s, audio_init_tx, audio_pkts_tx)
                     })
                     .ok();
 
@@ -313,12 +328,33 @@ impl PlayerEngine {
     pub fn set_paused(&self, paused: bool) {
         if let Some(s) = self.session.lock().unwrap().as_ref() {
             let sh = &s.shared;
+            // 直播长暂停后恢复：若已落后 live edge 过多，直接跳到边缘，
+            // 避免继续播放暂停期间囤积的过期缓冲。
+            if !paused {
+                if let Some(p) = &s.prefetch
+                    && p.is_live()
+                    && let Some(edge) = p.live_edge()
+                {
+                    let pos = sh.clock.position();
+                    // 目标延迟约等于直播前瞻窗；落后更多则视为过期。
+                    const LIVE_RESUME_LAG_SECS: f64 = 15.0;
+                    if edge - pos > LIVE_RESUME_LAG_SECS {
+                        // 略早于 edge，给解码留一点缓冲（约 2s）。
+                        let target = (edge - 2.0).max(0.0);
+                        *sh.seek.lock().unwrap() = Some(target);
+                        sh.seeking.store(true, Ordering::Relaxed);
+                        sh.clock.reset(target);
+                        p.set_position(target);
+                    }
+                }
+            }
             sh.paused.store(paused, Ordering::Relaxed);
             // 预缓冲期间时钟由 ticker 负责开播，这里不能把它提前启动
             // （否则开头那段静音会把时钟推快，音画永久错位）。
             if paused || !sh.prebuffering.load(Ordering::Relaxed) {
                 sh.clock.set_playing(!paused);
             }
+            sh.notify_wake();
         }
     }
 
@@ -339,6 +375,7 @@ impl PlayerEngine {
             if let Some(p) = &s.prefetch {
                 p.set_position(secs);
             }
+            s.shared.notify_wake();
         }
     }
 
@@ -516,9 +553,7 @@ fn demux_thread(
     url: String,
     fallback_url: String,
     shared: Arc<Shared>,
-    video_init_tx: SyncSender<VideoInit>,
     audio_init_tx: SyncSender<AudioInit>,
-    video_pkts_tx: SyncSender<ffmpeg::Packet>,
     audio_pkts_tx: SyncSender<ffmpeg::Packet>,
 ) {
     // 限制探测规模：HLS master 有多个变体，默认探测（5s/5MB）会把所有变体
@@ -628,14 +663,28 @@ fn demux_thread(
         .store(true, Ordering::Relaxed);
     shared.clock.set_playing(false);
 
-    // 通知解码线程建立解码器
-    if let Some(init) = vinfo {
-        if video_init_tx.send(init).is_err() {
-            return;
+    // 视频就地解码；音频参数交给音频解码线程。
+    let mut video_pipe: Option<VideoPipeline> = None;
+    if let Some((_idx, tb, start, parameters)) = vinfo {
+        match ffmpeg::codec::context::Context::from_parameters(parameters)
+            .ok()
+            .and_then(|ctx| ctx.decoder().video().ok())
+        {
+            Some(decoder) => {
+                video_pipe = Some(VideoPipeline::new(tb, start, decoder));
+            }
+            None => {
+                eprintln!("无法创建视频解码器");
+                if !has_audio {
+                    shared.send(PlayerEvent::Error("无法创建视频解码器".into()));
+                    return;
+                }
+                shared.has_video.store(false, Ordering::Relaxed);
+            }
         }
     }
     if let Some(init) = ainfo {
-        if audio_init_tx.send(init).is_err() {
+        if has_audio && audio_init_tx.send(init).is_err() {
             return;
         }
     }
@@ -647,24 +696,52 @@ fn demux_thread(
     shared.stream_ready.store(true, Ordering::Relaxed);
     shared.send(PlayerEvent::Opened {
         duration,
-        has_video,
+        has_video: video_pipe.is_some(),
     });
 
-    // 解复用主循环：只做路由。视频包队列很浅（~1s），因此解复用基本跟着视频
-    // 解码的节奏走，音频包能持续穿过；万一视频侧卡住超过 1s，宁可丢一个视频包
-    // 也不能让音频断供（音频断供 = 主时钟停摆 = 全链路死锁，实测真流可复现）。
+    // 解复用主循环：视频就地解码 → pending 单槽；音频包路由到解码线程。
     let trace = std::env::var_os("M3U8_TRACE").is_some();
     let mut n = 0u64;
+    let mut drop_until_key = false;
+    let mut last_epoch = shared.seek_gen.load(Ordering::Relaxed);
     loop {
         if shared.stop.load(Ordering::Relaxed) {
             return;
         }
-        if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(8));
-            continue;
-        }
+        // seek 必须先于暂停：暂停拖进度条时仍要定位，并刷一帧静帧。
         if let Some(secs) = shared.take_seek() {
             do_seek(&mut input, secs, &shared);
+            drop_until_key = false;
+            last_epoch = shared.seek_gen.load(Ordering::Relaxed);
+            if let Some(pipe) = video_pipe.as_mut() {
+                pipe.flush_decoder();
+                pipe.last_pts = 0.0;
+            }
+            // 清 pending
+            if let Some(old) = shared.pending.lock().unwrap().take() {
+                shared.frame_pool.give(old.data);
+            }
+            if shared.paused.load(Ordering::Relaxed) {
+                if let Some(pipe) = video_pipe.as_mut() {
+                    pump_still_after_seek(&mut input, vindex, pipe, &shared, last_epoch);
+                }
+            }
+            continue;
+        }
+        let epoch = shared.seek_gen.load(Ordering::Relaxed);
+        if epoch != last_epoch {
+            last_epoch = epoch;
+            if let Some(pipe) = video_pipe.as_mut() {
+                pipe.flush_decoder();
+                pipe.last_pts = 0.0;
+            }
+        }
+        if shared.paused.load(Ordering::Relaxed) {
+            let guard = shared.wake_lock.lock().unwrap();
+            let _ = shared
+                .wake_cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap();
             continue;
         }
 
@@ -676,86 +753,75 @@ fn demux_thread(
         };
         if trace && read_ms > 200 {
             eprintln!(
-                "[demux] 读包耗时 {read_ms}ms（包 #{n}, 已读 {} 帧内容？）",
+                "[demux] 读包耗时 {read_ms}ms（包 #{n}, pos={:.2}s）",
                 shared.clock.position()
             );
         }
         n += 1;
         let idx = stream.index();
         if Some(idx) == vindex {
-            // 视频包：队列满时短暂等待（浅队列，基本不会等）；超过 1s 由
-            // send_video_packet 的安全阀丢弃，保证音频永远有供给。
-            let t1 = std::time::Instant::now();
-            send_video_packet(&video_pkts_tx, packet, &shared);
-            if trace && t1.elapsed().as_millis() > 200 {
-                eprintln!(
-                    "[demux] 视频队列阻塞 {}ms（pos={:.2}s）",
-                    t1.elapsed().as_millis(),
-                    shared.clock.position()
-                );
+            if drop_until_key {
+                if !packet.is_key() {
+                    shared.vpkts_dropped.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                drop_until_key = false;
+            }
+            if let Some(pipe) = video_pipe.as_mut() {
+                pipe.decode(&packet, &shared, last_epoch);
             }
         } else if Some(idx) == aindex {
-            // 音频是主时钟：满则短暂等待（环形缓冲背压），绝不丢弃
-            let t1 = std::time::Instant::now();
             send_audio_packet(&audio_pkts_tx, packet, &shared);
-            if trace && t1.elapsed().as_millis() > 200 {
-                eprintln!(
-                    "[demux] 音频队列阻塞 {}ms（pos={:.2}s）",
-                    t1.elapsed().as_millis(),
-                    shared.clock.position()
-                );
-            }
         }
         // 其余流忽略
     }
 
+    if let Some(pipe) = video_pipe.as_mut() {
+        pipe.flush(&shared, last_epoch);
+    }
     if !shared.stop.load(Ordering::Relaxed) {
         shared.clock.set_playing(false);
         shared.send(PlayerEvent::Ended);
     }
 }
 
-/// 把视频包送入解码线程（不丢包；仅在 seek/停止时放弃当前包）。
-///
-/// 与音频同理：视频解码线程独立，阻塞解复用不会直接饿死音频；队列深度按秒设计
-/// （512 包 ≈ 20s），因此正常情况下几乎不会阻塞。
-fn send_video_packet(
-    tx: &SyncSender<ffmpeg::Packet>,
-    mut packet: ffmpeg::Packet,
+/// 暂停态 seek 后：读到下一个视频关键帧并解码，经 `force_still` 刷新静帧。
+fn pump_still_after_seek(
+    input: &mut ffmpeg::format::context::Input,
+    vindex: Option<usize>,
+    pipe: &mut VideoPipeline,
     shared: &Shared,
+    epoch: u64,
 ) {
-    let start = std::time::Instant::now();
-    loop {
-        if shared.stop.load(Ordering::Relaxed) || shared.seeking.load(Ordering::Relaxed) {
-            shared.vpkts_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
+    let Some(vindex) = vindex else {
+        return;
+    };
+    shared.force_still.store(true, Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while std::time::Instant::now() < deadline {
+        if shared.stop.load(Ordering::Relaxed) {
+            break;
         }
-        if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(4));
+        if shared.seek.lock().unwrap().is_some() {
+            break;
+        }
+        let Some((stream, packet)) = input.packets().next() else {
+            break;
+        };
+        if stream.index() != vindex {
             continue;
         }
-        match tx.try_send(packet) {
-            Ok(()) => {
-                shared.vq.fetch_add(1, Ordering::Relaxed);
-                shared.vpkts_in.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Err(TrySendError::Full(p)) => {
-                packet = p;
-                // 安全阀：阻塞超过 1s 说明时钟/展示已经停住（缓冲枯竭）。
-                // 宁可丢一个视频包，也不能让音频饿死（那会造成永久死锁）。
-                if start.elapsed() > Duration::from_secs(1) {
-                    shared.vpkts_dropped.fetch_add(1, Ordering::Relaxed);
-                    return;
-                }
-                thread::sleep(Duration::from_millis(2));
-            }
-            Err(TrySendError::Disconnected(_)) => return,
+        if !packet.is_key() {
+            shared.vpkts_dropped.fetch_add(1, Ordering::Relaxed);
+            continue;
         }
+        pipe.decode(&packet, shared, epoch);
+        return;
     }
+    shared.force_still.store(false, Ordering::Relaxed);
 }
 
-/// 把音频包送入音频解码线程（主时钟，绝不丢）。
+/// 把音频包送入音频解码线程（主时钟，绝不丢）；满时 Condvar 等待。
 fn send_audio_packet(
     tx: &SyncSender<ffmpeg::Packet>,
     mut packet: ffmpeg::Packet,
@@ -766,7 +832,11 @@ fn send_audio_packet(
             return;
         }
         if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(4));
+            let guard = shared.wake_lock.lock().unwrap();
+            let _ = shared
+                .wake_cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap();
             continue;
         }
         match tx.try_send(packet) {
@@ -777,62 +847,22 @@ fn send_audio_packet(
             }
             Err(TrySendError::Full(p)) => {
                 packet = p;
-                thread::sleep(Duration::from_millis(4));
+                let guard = shared.wake_lock.lock().unwrap();
+                let _ = shared
+                    .wake_cv
+                    .wait_timeout(guard, Duration::from_millis(4))
+                    .unwrap();
             }
             Err(TrySendError::Disconnected(_)) => return,
         }
     }
 }
 
-/// 视频解码线程：独立于解复用，可安全阻塞（不会饿死音频）。
-fn video_decode_thread(
-    init_rx: Receiver<VideoInit>,
-    pkts_rx: Receiver<ffmpeg::Packet>,
-    frame_tx: SyncSender<VideoFrame>,
-    shared: Arc<Shared>,
-) {
-    let Ok((_index, tb, start, parameters)) = init_rx.recv() else {
-        return;
-    };
-    let Some(decoder) = ffmpeg::codec::context::Context::from_parameters(parameters)
-        .ok()
-        .and_then(|ctx| ctx.decoder().video().ok())
-    else {
-        eprintln!("无法创建视频解码器");
-        return;
-    };
-    let mut pipe = VideoPipeline::new(tb, start, decoder);
-    let mut last_epoch = shared.seek_gen.load(Ordering::Relaxed);
-
-    loop {
-        if shared.stop.load(Ordering::Relaxed) {
-            return;
-        }
-        let epoch = shared.seek_gen.load(Ordering::Relaxed);
-        if epoch != last_epoch {
-            last_epoch = epoch;
-            pipe.flush_decoder();
-            pipe.last_pts = 0.0;
-            while pkts_rx.try_recv().is_ok() {}
-            continue;
-        }
-        match pkts_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(packet) => {
-                pipe.decode(&packet, &shared, &frame_tx, last_epoch);
-                shared.vq.fetch_sub(1, Ordering::Relaxed);
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        }
-    }
-    pipe.flush(&shared, &frame_tx, last_epoch);
-}
-
-/// 音频解码线程：主时钟来源，环形缓冲被 cpal 排空。
+/// 音频解码线程：主时钟来源，SPSC 环被 cpal 排空。
 fn audio_decode_thread(
     init_rx: Receiver<AudioInit>,
     pkts_rx: Receiver<ffmpeg::Packet>,
-    ring: Arc<AudioRing>,
+    mut producer: AudioProducer,
     shared: Arc<Shared>,
 ) {
     let Ok((_index, _tb, _start, parameters)) = init_rx.recv() else {
@@ -849,7 +879,7 @@ fn audio_decode_thread(
         eprintln!("无法创建音频解码器");
         return;
     };
-    let mut pipe = AudioPipeline::new(decoder, rate, ring.clone());
+    let mut pipe = AudioPipeline::new(decoder, rate);
     let mut last_epoch = shared.seek_gen.load(Ordering::Relaxed);
 
     loop {
@@ -860,20 +890,22 @@ fn audio_decode_thread(
         if epoch != last_epoch {
             last_epoch = epoch;
             pipe.flush_decoder();
-            ring.clear();
+            producer.request_flush();
             while pkts_rx.try_recv().is_ok() {}
+            shared.notify_wake();
             continue;
         }
         match pkts_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(packet) => {
-                pipe.decode(&packet, &shared);
+                pipe.decode(&packet, &shared, &mut producer);
                 shared.aq.fetch_sub(1, Ordering::Relaxed);
+                shared.notify_wake(); // 可能解除 demux 在音频队列满上的等待
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    pipe.flush(&shared);
+    pipe.flush(&shared, &mut producer);
 }
 
 /// seek：解复用层只负责定位与纪元递增；解码器冲刷由各自解码线程按纪元执行。
@@ -887,9 +919,15 @@ fn do_seek(input: &mut ffmpeg::format::context::Input, secs: f64, shared: &Share
     shared.seek_gen.fetch_add(1, Ordering::Relaxed);
     shared.vframes_decoded.store(0, Ordering::Relaxed);
     shared.vframes_presented.store(0, Ordering::Relaxed);
-    *shared.latest.lock().unwrap() = None;
+    if let Some(old) = shared.latest.lock().unwrap().take() {
+        shared.frame_pool.give(old.data);
+    }
+    if let Some(old) = shared.pending.lock().unwrap().take() {
+        shared.frame_pool.give(old.data);
+    }
     shared.seeking.store(false, Ordering::Relaxed);
     shared.clock.reset(secs);
+    shared.notify_wake();
     // 有音频时重新攒一点缓冲再开播，避免 seek 后开头一段静音把时钟推快。
     // 同时必须等 seek 后的首帧视频解码出来（vframes_decoded 已清零），否则时钟
     // 会先跑、关键帧之前的视频 PTS 落后被展示线程整段丢弃 → 有声无画。
@@ -932,15 +970,8 @@ impl VideoPipeline {
         }
     }
 
-    fn decode(
-        &mut self,
-        packet: &ffmpeg::Packet,
-        shared: &Shared,
-        video_tx: &SyncSender<VideoFrame>,
-        epoch: u64,
-    ) {
+    fn decode(&mut self, packet: &ffmpeg::Packet, shared: &Shared, epoch: u64) {
         // 央视 h5e 加密流检测：视频 NAL type 25 且首字节 1 即加密标记。
-        // 这种流用任何标准解码器都只会「花屏」，明确报错比让用户看马赛克好。
         if self.h5e_scanned < 400 {
             self.h5e_scanned += 1;
             if is_h5e_packet(packet) && shared.h5e_markers.fetch_add(1, Ordering::Relaxed) >= 2 {
@@ -950,6 +981,7 @@ impl VideoPipeline {
                         .into(),
                 ));
                 shared.stop.store(true, Ordering::Relaxed);
+                shared.notify_wake();
                 return;
             }
         }
@@ -961,18 +993,11 @@ impl VideoPipeline {
             if self.decoder.receive_frame(&mut frame).is_err() {
                 break;
             }
-            self.emit(frame, shared, video_tx, epoch);
+            self.emit(frame, shared, epoch);
         }
     }
 
-    fn emit(
-        &mut self,
-        frame: VideoRaw,
-        shared: &Shared,
-        video_tx: &SyncSender<VideoFrame>,
-        epoch: u64,
-    ) {
-        // seek 已发生：丢弃本包解出的旧帧，避免污染 seek 后的首帧对齐与预缓冲条件。
+    fn emit(&mut self, frame: VideoRaw, shared: &Shared, epoch: u64) {
         if shared.seek_gen.load(Ordering::Relaxed) != epoch {
             return;
         }
@@ -986,11 +1011,6 @@ impl VideoPipeline {
             .map(|p| self.norm.norm(p))
             .unwrap_or_else(|| self.last_pts + 0.033)
             .max(0.0);
-        // 首帧时间线对齐：直播流的 pts 常是绝对值（例如 24893s），也可能首个
-        // 关键帧来得很慢。无论哪种情况，首帧都应该「现在就播」，否则播放线程会
-        // 一直等一个几小时后的 pts，解码器塞满 → 整条管线卡死（实测直播 0 帧）。
-        // seek 后同理：FFmpeg 常落到目标前的关键帧，原始 PTS 落后时钟；必须把
-        // 时间线平移到当前时钟，否则展示线程会把整段新帧当过期丢掉（有声无画）。
         let mut pts = pts;
         let clock = shared.clock.position();
         if shared.vframes_decoded.load(Ordering::Relaxed) == 0 {
@@ -999,8 +1019,6 @@ impl VideoPipeline {
                 pts = clock;
             }
         } else if shared.clock.playing() && pts < clock - 3.0 {
-            // 兜底：时间线意外落后时钟（直播时间戳跳变等）→ 平移到当前时刻，
-            // 避免整段画面被当作过期帧丢弃后永久黑屏。
             self.norm.shift(clock - pts);
             pts = clock;
         }
@@ -1024,30 +1042,23 @@ impl VideoPipeline {
             }
         }
 
-        let stride = self.out.stride(0);
-        let data0 = self.out.data(0);
-        let row_bytes = self.dst_w as usize * 4;
-        let mut data = Vec::with_capacity(row_bytes * self.dst_h as usize);
-        for y in 0..self.dst_h as usize {
-            let start = y * stride;
-            let end = start + row_bytes;
-            if end > data0.len() {
-                return;
-            }
-            data.extend_from_slice(&data0[start..end]);
-        }
+        let Some(data) = frame::copy_bgra_plane(
+            self.out.data(0),
+            self.out.stride(0),
+            self.dst_w,
+            self.dst_h,
+            &shared.frame_pool,
+        ) else {
+            return;
+        };
 
-        if send_video(
-            video_tx,
-            VideoFrame {
-                data,
-                width: self.dst_w,
-                height: self.dst_h,
-                pts,
-            },
-            shared,
-            epoch,
-        ) {
+        let vf = VideoFrame {
+            data,
+            width: self.dst_w,
+            height: self.dst_h,
+            pts,
+        };
+        if publish_decoded_frame(vf, shared, epoch) {
             shared.vframes_decoded.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -1072,7 +1083,7 @@ impl VideoPipeline {
         self.decoder.flush();
     }
 
-    fn flush(&mut self, shared: &Shared, video_tx: &SyncSender<VideoFrame>, epoch: u64) {
+    fn flush(&mut self, shared: &Shared, epoch: u64) {
         if self.decoder.send_eof().is_err() {
             return;
         }
@@ -1081,12 +1092,12 @@ impl VideoPipeline {
             if self.decoder.receive_frame(&mut frame).is_err() {
                 break;
             }
-            self.emit(frame, shared, video_tx, epoch);
+            self.emit(frame, shared, epoch);
         }
     }
 }
 
-/// 音频管线：解码 + 重采样为立体声 f32 + 压入环形缓冲。
+/// 音频管线：解码 + 重采样为立体声 f32 + 压入 SPSC 环。
 struct AudioPipeline {
     decoder: ffmpeg::decoder::Audio,
     resampler: Option<Resampler>,
@@ -1094,15 +1105,10 @@ struct AudioPipeline {
     src_layout: ChannelLayout,
     src_rate: u32,
     dst_rate: u32,
-    ring: Arc<AudioRing>,
 }
 
 impl AudioPipeline {
-    fn new(
-        decoder: ffmpeg::decoder::Audio,
-        dst_rate: u32,
-        ring: Arc<AudioRing>,
-    ) -> Self {
+    fn new(decoder: ffmpeg::decoder::Audio, dst_rate: u32) -> Self {
         Self {
             decoder,
             resampler: None,
@@ -1110,11 +1116,10 @@ impl AudioPipeline {
             src_layout: ChannelLayout::STEREO,
             src_rate: 0,
             dst_rate,
-            ring,
         }
     }
 
-    fn decode(&mut self, packet: &ffmpeg::Packet, shared: &Shared) {
+    fn decode(&mut self, packet: &ffmpeg::Packet, shared: &Shared, producer: &mut AudioProducer) {
         if self.decoder.send_packet(packet).is_err() {
             return;
         }
@@ -1123,20 +1128,14 @@ impl AudioPipeline {
             if self.decoder.receive_frame(&mut frame).is_err() {
                 break;
             }
-            self.emit(&frame, shared);
+            self.emit(&frame, shared, producer);
         }
     }
 
-    fn emit(&mut self, frame: &AudioFrame, shared: &Shared) {
+    fn emit(&mut self, frame: &AudioFrame, shared: &Shared, producer: &mut AudioProducer) {
         if !self.ensure_resampler(frame) {
             return;
         }
-        // 输出缓冲必须按目标采样率放大后再交给重采样器。
-        //
-        // ffmpeg-next 的 `Resampler::run` 只在输出帧「为空」时才分配缓冲，且按
-        // **输入**样本数分配；22050Hz 的流上调到 48000Hz 时每包应产出 2229 帧，
-        // 却只能写出 1024 帧（其余被截断丢弃）。结果是音频以 2.18 倍速被声卡抽走，
-        // 环形缓冲永远补不满 —— 真机上表现为持续卡顿、音画不同步。
         let src_n = frame.samples();
         if src_n == 0 {
             return;
@@ -1151,7 +1150,12 @@ impl AudioPipeline {
             return;
         }
         let data = out.plane::<f32>(0);
-        push_audio(&self.ring, data, shared);
+        let n = producer.push_some(data, shared);
+        if n > 0 {
+            shared
+                .audio_samples
+                .fetch_add(n as u64, Ordering::Relaxed);
+        }
     }
 
     fn ensure_resampler(&mut self, frame: &AudioFrame) -> bool {
@@ -1191,7 +1195,7 @@ impl AudioPipeline {
         self.decoder.flush();
     }
 
-    fn flush(&mut self, shared: &Shared) {
+    fn flush(&mut self, shared: &Shared, producer: &mut AudioProducer) {
         if self.decoder.send_eof().is_err() {
             return;
         }
@@ -1200,70 +1204,33 @@ impl AudioPipeline {
             if self.decoder.receive_frame(&mut frame).is_err() {
                 break;
             }
-            self.emit(&frame, shared);
+            self.emit(&frame, shared, producer);
         }
     }
 }
 
-/// 把一帧视频送入节流通道（仅视频解码线程调用，可安全阻塞）。
-/// 暂停时等待，seek/停止/纪元变化时丢弃；满则短等展示线程排空。
-fn send_video(
-    tx: &SyncSender<VideoFrame>,
-    mut frame: VideoFrame,
-    shared: &Shared,
-    epoch: u64,
-) -> bool {
-    loop {
-        if shared.stop.load(Ordering::Relaxed)
-            || shared.seeking.load(Ordering::Relaxed)
-            || shared.seek_gen.load(Ordering::Relaxed) != epoch
-        {
-            return false;
-        }
-        if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(4));
-            continue;
-        }
-        match tx.try_send(frame) {
-            Ok(()) => {
-                shared.fq.fetch_add(1, Ordering::Relaxed);
-                return true;
-            }
-            Err(TrySendError::Full(f)) => {
-                frame = f;
-                thread::sleep(Duration::from_millis(4));
-            }
-            Err(TrySendError::Disconnected(_)) => return false,
-        }
+/// demux 解出的帧：静帧直写 latest，否则进 pending 单槽。
+fn publish_decoded_frame(frame: VideoFrame, shared: &Shared, epoch: u64) -> bool {
+    if shared.stop.load(Ordering::Relaxed)
+        || shared.seek_gen.load(Ordering::Relaxed) != epoch
+    {
+        shared.frame_pool.give(frame.data);
+        return false;
     }
+    if shared.force_still.swap(false, Ordering::Relaxed) {
+        if let Some(old) = shared.latest.lock().unwrap().replace(frame) {
+            shared.frame_pool.give(old.data);
+        }
+        shared.vframes_presented.fetch_add(1, Ordering::Relaxed);
+        shared.send(PlayerEvent::FrameReady);
+        return true;
+    }
+    shared.publish_pending(frame);
+    true
 }
 
-/// 把重采样样本压入环形缓冲（背压：满则等待；seek/停止中断）。
-fn push_audio(ring: &AudioRing, data: &[f32], shared: &Shared) {
-    let mut pushed = 0usize;
-    while pushed < data.len() {
-        if shared.stop.load(Ordering::Relaxed) || shared.seeking.load(Ordering::Relaxed) {
-            return;
-        }
-        if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(4));
-            continue;
-        }
-        let n = ring.push_some(&data[pushed..]);
-        pushed += n;
-        if n > 0 {
-            shared
-                .audio_samples
-                .fetch_add(n as u64, Ordering::Relaxed);
-        }
-        if pushed < data.len() {
-            thread::sleep(Duration::from_millis(4));
-        }
-    }
-}
-
-/// 展示线程：按主时钟节拍发布最新帧。
-fn present_thread(rx: Receiver<VideoFrame>, shared: Arc<Shared>) {
+/// 展示线程：从 pending 单槽取帧，按主时钟写入 latest。
+fn present_thread(shared: Arc<Shared>) {
     let mut last_epoch = 0u64;
     let mut last_pts = f64::NEG_INFINITY;
     loop {
@@ -1274,67 +1241,95 @@ fn present_thread(rx: Receiver<VideoFrame>, shared: Arc<Shared>) {
         if epoch != last_epoch {
             last_epoch = epoch;
             last_pts = f64::NEG_INFINITY;
-            while rx.try_recv().is_ok() {}
+            if let Some(old) = shared.pending.lock().unwrap().take() {
+                shared.frame_pool.give(old.data);
+            }
             continue;
         }
-        if shared.paused.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(8));
+        if shared.paused.load(Ordering::Relaxed) && !shared.force_still.load(Ordering::Relaxed)
+        {
+            let guard = shared.wake_lock.lock().unwrap();
+            let _ = shared
+                .wake_cv
+                .wait_timeout(guard, Duration::from_millis(50))
+                .unwrap();
             continue;
         }
 
-        let frame = match rx.recv_timeout(Duration::from_millis(60)) {
-            Ok(f) => {
-                shared.fq.fetch_sub(1, Ordering::Relaxed);
-                f
+        let frame = {
+            let mut slot = shared.pending.lock().unwrap();
+            if slot.is_none() {
+                let (guard, _) = shared
+                    .pending_cv
+                    .wait_timeout(slot, Duration::from_millis(50))
+                    .unwrap();
+                slot = guard;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            slot.take()
+        };
+        let Some(frame) = frame else {
+            continue;
         };
         if shared.seek_gen.load(Ordering::Relaxed) != last_epoch {
+            shared.frame_pool.give(frame.data);
             continue;
         }
 
-        // 等待到播放时刻（允许 10ms 提前）。主时钟由声卡实时推进；预缓冲/暂停期间
-        // 时钟不动，视频一起等待，等开播后严格按 PTS 播放，保证音画同步。
+        // 等待到播放时刻（允许 10ms 提前）。
+        let mut frame = frame;
         loop {
             if shared.stop.load(Ordering::Relaxed) {
+                shared.frame_pool.give(frame.data);
                 return;
             }
             if shared.paused.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(8));
+                let guard = shared.wake_lock.lock().unwrap();
+                let _ = shared
+                    .wake_cv
+                    .wait_timeout(guard, Duration::from_millis(50))
+                    .unwrap();
                 continue;
             }
             if shared.seek_gen.load(Ordering::Relaxed) != last_epoch {
+                shared.frame_pool.give(frame.data);
                 break;
+            }
+            // 等待期间 demux 又写入了更新的 pending：换用新帧，旧帧还池。
+            if let Some(newer) = shared.pending.lock().unwrap().take() {
+                shared.frame_pool.give(frame.data);
+                frame = newer;
+                continue;
             }
             let delta = frame.pts - shared.clock.position();
             if delta <= 0.010 {
+                let frame_pts = frame.pts;
+                if frame_pts <= last_pts {
+                    shared.vframes_dup_pts.fetch_add(1, Ordering::Relaxed);
+                }
+                last_pts = frame_pts;
+                if let Some(old) = shared.latest.lock().unwrap().replace(frame) {
+                    shared.frame_pool.give(old.data);
+                }
+                shared.vframes_presented.fetch_add(1, Ordering::Relaxed);
+                shared.send(PlayerEvent::FrameReady);
+                break;
+            }
+            if delta < -0.5 {
+                shared.frame_pool.give(frame.data);
                 break;
             }
             let ms = (delta * 1000.0) as u64;
-            thread::sleep(Duration::from_millis(ms.clamp(2, 20)));
+            let guard = shared.pending.lock().unwrap();
+            let _ = shared
+                .pending_cv
+                .wait_timeout(guard, Duration::from_millis(ms.clamp(2, 20)))
+                .unwrap();
         }
-        if shared.seek_gen.load(Ordering::Relaxed) != last_epoch {
-            continue;
-        }
-        // 已严重落后（>0.5s）：丢弃，避免积压帧逐个「快进」追赶
-        if frame.pts - shared.clock.position() < -0.5 {
-            continue;
-        }
-
-        let frame_pts = frame.pts;
-        if frame_pts <= last_pts {
-            shared.vframes_dup_pts.fetch_add(1, Ordering::Relaxed);
-        }
-        last_pts = frame_pts;
-        *shared.latest.lock().unwrap() = Some(frame);
-        shared.vframes_presented.fetch_add(1, Ordering::Relaxed);
-        shared.send(PlayerEvent::FrameReady);
     }
 }
 
 /// 位置上报线程（同时负责结束预缓冲）。
-fn ticker_thread(shared: Arc<Shared>, ring: Arc<AudioRing>) {
+fn ticker_thread(shared: Arc<Shared>, level: AudioLevel) {
     let rate = shared.audio_rate.load(Ordering::Relaxed).max(1) as f64;
     let has_audio = shared.audio_rate.load(Ordering::Relaxed) > 0;
     let prebuffer_samples = (rate * 0.5) as usize * 2; // 0.5s 立体声
@@ -1345,9 +1340,7 @@ fn ticker_thread(shared: Arc<Shared>, ring: Arc<AudioRing>) {
         if shared.prebuffering.load(Ordering::Relaxed) {
             if shared.stream_ready.load(Ordering::Relaxed) {
                 prebuffer_ms += tick.as_millis() as u64;
-                // 开播条件：音频攒够 0.5s（或没有音频）且首个视频帧已解码（或没有
-                // 视频）。这样音画从同一时刻起播；3s 超时兜底，避免异常流永远等待。
-                let audio_ok = !has_audio || ring.level() >= prebuffer_samples;
+                let audio_ok = !has_audio || level.get() >= prebuffer_samples;
                 let video_ok = !shared.has_video.load(Ordering::Relaxed)
                     || shared.vframes_decoded.load(Ordering::Relaxed) > 0;
                 if (audio_ok && video_ok) || prebuffer_ms >= 3000 {
@@ -1355,6 +1348,7 @@ fn ticker_thread(shared: Arc<Shared>, ring: Arc<AudioRing>) {
                     if !shared.paused.load(Ordering::Relaxed) {
                         shared.clock.set_playing(true);
                     }
+                    shared.notify_wake();
                 }
             }
         } else {
