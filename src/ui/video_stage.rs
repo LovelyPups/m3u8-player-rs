@@ -4,6 +4,7 @@
 //! 所有叠加元素用 absolute 定位在同一 relative 容器里，绘制顺序即命中顺序：
 //! 越靠后的 child 越在上层，因此控制条最后绘制以保证可点击。
 
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::app::RootView;

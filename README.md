@@ -82,10 +82,24 @@ cargo build --release
 
 ### Windows portable（exe + FFmpeg DLL + zip）
 
+在 Windows 本机：
+
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
 # 已构建过可跳过编译：
 powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1 -SkipBuild
+```
+
+在 Linux 上交叉编译 Win64（适合不想在 Windows 装工具链）：
+
+```bash
+# 依赖：mingw-w64、zip、rustup target x86_64-pc-windows-gnu
+# GPUI D3D11：release 交叉编译需要预编译 .cso（仓库已带 vendor/gpui-d3d11-shaders；
+# 升级 gpui 后可用 wine+mingw 重跑 ./scripts/prepare-gpui-shaders.sh）
+chmod +x scripts/package-windows-cross.sh
+./scripts/package-windows-cross.sh
+# 已构建过：
+SKIP_BUILD=1 ./scripts/package-windows-cross.sh
 ```
 
 产物：
@@ -123,8 +137,10 @@ scripts/       环境安装与打包
   setup-windows.ps1
   setup-linux.sh
   package-windows.ps1
+  package-windows-cross.sh   # Linux → Win64 交叉打包
+  prepare-gpui-shaders.sh    # 交叉编译用 D3D11 .cso
   package-linux.sh
-vendor/        本地构建依赖（大文件默认不提交）
+vendor/        本地构建依赖（FFmpeg 等大文件默认不提交；gpui .cso 会提交）
 dist/          打包输出（gitignore）
 ```
 

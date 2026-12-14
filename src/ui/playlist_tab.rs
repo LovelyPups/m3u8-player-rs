@@ -205,7 +205,7 @@ fn row(
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(rgb(if active_hint_color(is_active) { TEXT } else { TEXT_MUTED }))
+                        .text_color(rgb(active_hint_color(is_active)))
                         .text_ellipsis()
                         .child(hint),
                 ),
