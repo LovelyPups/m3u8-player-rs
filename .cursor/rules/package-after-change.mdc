@@ -1,0 +1,14 @@
+---
+description: 改完代码只打包、不自测；由用户实测后反馈
+alwaysApply: true
+---
+
+# 改完即打包，不做自测
+
+改完本仓库代码后：
+
+- **不要**主动跑 `cargo test` / 冒烟 / GUI 自测来「验证修好了」
+- **要**直接按当前平台打包新版本交给用户（Linux：`./scripts/package-linux.sh`；Windows：`scripts/package-windows.ps1`）
+- 用户自己实测后再根据反馈继续改
+
+例外：用户明确要求编译检查、跑测试或排查构建失败时，再执行对应命令。

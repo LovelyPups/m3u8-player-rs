@@ -54,9 +54,9 @@ pub fn render(view: &RootView, cx: &mut Context<RootView>) -> Div {
         .child(time_label(state))
         .child(volume(view))
         .child(
-            ctl_button("fullscreen", "⛶").on_click(cx.listener(|_, _, window, cx| {
-                window.toggle_fullscreen();
-                cx.notify();
+            ctl_button("fullscreen", "⛶").on_click(cx.listener(|this, _, window, cx| {
+                // 先抢根焦点再切全屏，避免卸掉输入框后窗口无焦点导致 Esc 失效。
+                this.toggle_fullscreen(window, cx);
             })),
         )
         .child(

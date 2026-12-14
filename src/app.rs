@@ -37,6 +37,9 @@ actions!(m3u8_player, [
 pub struct RootView {
     /// 播放/列表状态（纯逻辑，见 state.rs）
     pub state: AppState,
+    /// 根视图焦点：快捷键 `on_action` 必须挂在焦点链上；无焦点时 GPUI
+    /// 只从窗口根分发，进不了本视图的动作处理器（全屏后 Esc 失效的根因）。
+    pub focus_handle: FocusHandle,
     /// 顶部 URL 输入
     pub url_input: Entity<InputState>,
     /// 播放列表搜索框
@@ -80,6 +83,10 @@ pub struct RootView {
 
 impl RootView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // tab_stop(false)：根容器可程序化聚焦以承接快捷键，但不参与 Tab 循环。
+        let focus_handle = cx.focus_handle().tab_stop(false);
+        focus_handle.focus(window, cx);
+
         let url_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入 m3u8 链接，回车播放"));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索视频..."));
@@ -123,6 +130,15 @@ impl RootView {
             }
         }));
 
+        // 全屏会卸掉顶栏/侧栏；若焦点还在被卸掉的输入框上，窗口会落入「无焦点」，
+        // 快捷键只从窗口根分发，RootView 的 on_action（含 Esc）接不到。仅在全屏时
+        // 抢回焦点，避免干扰对话框等其它焦点恢复。
+        _subscriptions.push(cx.on_focus_lost(window, |this, window, cx| {
+            if window.is_fullscreen() {
+                this.focus_handle.focus(window, cx);
+            }
+        }));
+
         // 引擎事件泵：channel → 主线程更新状态 → 重绘
         let (player, events) = PlayerEngine::new();
         let _event_pump = cx.spawn(async move |this, cx| {
@@ -152,6 +168,7 @@ impl RootView {
 
         let mut view = Self {
             state: AppState::new(),
+            focus_handle,
             url_input,
             search_input,
             volume,
@@ -538,6 +555,22 @@ impl RootView {
             self.video_frame = frame.into_render_image();
         }
     }
+
+    /// 切换全屏并确保根视图持有焦点。
+    ///
+    /// 进入全屏会卸掉顶栏/侧栏（含已聚焦的输入框）；若不先抢焦点，窗口会落入
+    ///「无焦点」状态，Esc/`F` 等 `on_action` 快捷键不再沿焦点链分发。
+    pub fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        window.toggle_fullscreen();
+        cx.notify();
+    }
+}
+
+impl Focusable for RootView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl Render for RootView {
@@ -545,6 +578,7 @@ impl Render for RootView {
         // 快捷键动作（DESIGN §11）：绑定在根元素上（`InteractiveElement::on_action`，
         // layout 阶段注册，闭包在按键分发时于 bubble 阶段回调）；
         // 绑定带 "!input" context，输入框聚焦时不触发。
+        // 必须 `.track_focus`：无焦点时 GPUI 只从窗口根节点分发，本层监听不到。
         let root = cx.entity();
 
         let show_bottom = self.state.bottom_bar_visible();
@@ -552,6 +586,7 @@ impl Render for RootView {
         let fullscreen = window.is_fullscreen();
 
         div()
+            .track_focus(&self.focus_handle)
             .size_full()
             .flex()
             .flex_col()
@@ -609,8 +644,9 @@ impl Render for RootView {
                 let root = root.clone();
                 move |_: &ToggleFullscreen, window, app| {
                     key_trace("F");
-                    window.toggle_fullscreen();
-                    let _ = app.update_entity(&root, |_, cx| cx.notify());
+                    let _ = app.update_entity(&root, |this, cx| {
+                        this.toggle_fullscreen(window, cx);
+                    });
                 }
             })
             .on_action({
@@ -618,8 +654,9 @@ impl Render for RootView {
                 move |_: &ExitFullscreen, window, app| {
                     if window.is_fullscreen() {
                         key_trace("Esc");
-                        window.toggle_fullscreen();
-                        let _ = app.update_entity(&root, |_, cx| cx.notify());
+                        let _ = app.update_entity(&root, |this, cx| {
+                            this.toggle_fullscreen(window, cx);
+                        });
                     }
                 }
             })
